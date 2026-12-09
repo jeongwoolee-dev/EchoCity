@@ -42,6 +42,8 @@ MonoBehaviour:
   - RespawnSpaceship
   - RPC_ApplyAppearance
   - RPC_ApplyStun
+  - RPC_ApplySilence
+  - RPC_SpawnEchoWave
   DisableAutoOpenWizard: 1
   ShowSettings: 1
   DevRegionSetOnce: 0

@@ -565,6 +565,7 @@ GameObject:
   - component: {fileID: 1361220537460107253}
   - component: {fileID: 6306941140982878711}
   - component: {fileID: 3889686266645711576}
+  - component: {fileID: 2602181021288933924}
   m_Layer: 0
   m_Name: PlayerAvatar
   m_TagString: Player
@@ -720,6 +721,35 @@ MonoBehaviour:
   cameraOffset: {x: 0, y: 16, z: -11}
   cameraEulerAngles: {x: 55, y: 0, z: 0}
   cameraFollowSmooth: 10
+--- !u!114 &2602181021288933924
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 7216649590762174398}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 38cd6e044a619b5409e160fa01459f80, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::EchoEmitter
+  echoWavePrefab: {fileID: 7502318540617825617, guid: 9429c32c9ebbaf046b693f3684142a64, type: 3}
+  waveHeightOffset: 0.08
+  footstepInterval: 0.6
+  footstepRadius: 3
+  footstepDuration: 0.8
+  manualPulseRadius: 12
+  manualPulseDuration: 2
+  manualPulseCooldown: 2.5
+  chatEchoRadius: 15
+  chatEchoDuration: 2.5
+  chatEchoCooldown: 4
+  dashEchoRadius: 6
+  dashEchoDuration: 1.2
+  cubeSignalInterval: 1.5
+  cubeSignalRadius: 5
+  cubeSignalDuration: 1
+  cubeSignalColor: {r: 1, g: 0.84, b: 0.15, a: 1}
 --- !u!1 &7346751112140852594
 GameObject:
   m_ObjectHideFlags: 0
