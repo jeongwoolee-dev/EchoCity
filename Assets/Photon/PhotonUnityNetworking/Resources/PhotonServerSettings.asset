@@ -50,6 +50,14 @@ MonoBehaviour:
   - RPC_StartMatch
   - RPC_SyncAllStats
   - RPC_SyncTimer
+  - RPC_ConfirmDeliverCube
+  - RPC_ConfirmPickupCube
+  - RPC_DropCubeFromPlayer
+  - RPC_RequestDashSteal
+  - RPC_RequestDeliverCube
+  - RPC_RequestPickupCube
+  - RPC_SpawnGroundCube
+  - RPC_TransferCubeOnSteal
   DisableAutoOpenWizard: 1
   ShowSettings: 1
   DevRegionSetOnce: 0
