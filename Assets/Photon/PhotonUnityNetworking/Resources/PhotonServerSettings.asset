@@ -41,6 +41,7 @@ MonoBehaviour:
   - Fire
   - RespawnSpaceship
   - RPC_ApplyAppearance
+  - RPC_ApplyStun
   DisableAutoOpenWizard: 1
   ShowSettings: 1
   DevRegionSetOnce: 0

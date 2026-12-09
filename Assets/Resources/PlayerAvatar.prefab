@@ -564,6 +564,7 @@ GameObject:
   - component: {fileID: 8212385908739147794}
   - component: {fileID: 1361220537460107253}
   - component: {fileID: 6306941140982878711}
+  - component: {fileID: 3889686266645711576}
   m_Layer: 0
   m_Name: PlayerAvatar
   m_TagString: Player
@@ -698,6 +699,27 @@ MonoBehaviour:
   emissionIntensity: 2.5
   isLobbyPreview: 0
   previewRotateSpeed: 35
+--- !u!114 &3889686266645711576
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 7216649590762174398}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 3c72d186f14a86e4dadccce6b74a2c8e, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::PlayerController
+  baseMoveSpeed: 6
+  cubeCarrySpeed: 5.1
+  rotateSpeed: 720
+  dashSpeed: 15
+  dashDuration: 0.25
+  dashCooldown: 4
+  cameraOffset: {x: 0, y: 16, z: -11}
+  cameraEulerAngles: {x: 55, y: 0, z: 0}
+  cameraFollowSmooth: 10
 --- !u!1 &7346751112140852594
 GameObject:
   m_ObjectHideFlags: 0
