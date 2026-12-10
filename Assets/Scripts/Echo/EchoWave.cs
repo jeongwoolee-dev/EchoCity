@@ -4,7 +4,7 @@ using UnityEngine;
 /// <summary>
 /// [역할] 어둠 속 아레나에서 음파가 발생했을 때 원형 네온 링(LineRenderer)과
 /// Point Light 조명 반경을 실시간으로 확장·페이드아웃시켜 주변 지형을 노출하고,
-/// 외부 음원 파일 없이 C# AudioClip.Create로 합성한 3D 네온 신스 효과음을 자동 재생하는 컴포넌트입니다.
+/// 3D 공간 효과음(커스텀 AudioClip 우선 재생, 미연결 시 다크 사이버펑크 잔향 신스 자동 합성)을 재생합니다.
 /// 또한 AI 경비 드론(GuardDroneAI)이 소리 발생 좌표를 감지할 수 있도록 전역 이벤트를 통보합니다.
 /// </summary>
 [RequireComponent(typeof(LineRenderer))]
@@ -21,14 +21,14 @@ public class EchoWave : MonoBehaviour
     // === 절차적 사운드 합성 상수 및 메모리 캐시 (최초 1회만 생성해 CPU 부하 차단) ===
     private const int SAMPLE_RATE = 44100;
 
-    private static AudioClip clipFootstep;
-    private static AudioClip clipSonarBlip;
-    private static AudioClip clipCubeSignal;
-    private static AudioClip clipDash;
-    private static AudioClip clipEmp;
-    private static AudioClip clipManualPulse;
-    private static AudioClip clipChatEcho;
-    private static AudioClip clipOverchargeSonar;
+    private static AudioClip synthFootstep;
+    private static AudioClip synthSonarBlip;
+    private static AudioClip synthCubeSignal;
+    private static AudioClip synthDash;
+    private static AudioClip synthEmp;
+    private static AudioClip synthManualPulse;
+    private static AudioClip synthChatEcho;
+    private static AudioClip synthOverchargeSonar;
     private static float lastSonarBlipTime = -10f; // 소나 미니 마커 동시 재생 시 음량 겹침 방지
 
     [Header("컴포넌트 연결")]
@@ -56,22 +56,31 @@ public class EchoWave : MonoBehaviour
     [Tooltip("링 외곽 벽면까지 빛이 닿도록 추가하는 조명 여유 반경 (m)")]
     [SerializeField] private float lightRangePadding = 2.5f;
 
-    [Header("절차적(Procedural) 3D 네온 사운드 설정")]
-    [Tooltip("음파 발생 시 자동 합성 효과음을 재생할지 여부")]
+    [Header("3D 사운드 공통 설정")]
+    [Tooltip("음파 발생 시 효과음을 재생할지 여부")]
     [SerializeField] private bool enableEchoSound = true;
 
     [Tooltip("전체 음파 효과음 기본 볼륨 (0.0 ~ 1.0)")]
     [Range(0f, 1f)]
-    [SerializeField] private float masterVolume = 0.85f;
+    [SerializeField] private float masterVolume = 0.78f;
 
-    [Tooltip("탑다운 카메라 거리(약 19.4m)를 보정해 내 주변 소리가 선명히 들리는 최소 감쇠 거리 (m)")]
-    [SerializeField] private float minAudioDistance = 20.0f;
+    [Tooltip("탑다운 카메라 높이를 보정해 내 주변 소리가 또렷하게 들리는 최소 감쇠 거리 (m)")]
+    [SerializeField] private float minAudioDistance = 22.0f;
 
-    [Tooltip("아레나 반대편 소리가 자연스럽게 줄어드는 최대 가청 거리 (m)")]
-    [SerializeField] private float maxAudioDistance = 50.0f;
+    [Tooltip("아레나 반대편 소리가 서서히 멀어지는 최대 가청 거리 (m)")]
+    [SerializeField] private float maxAudioDistance = 52.0f;
+
+    [Header("커스텀 효과음 슬롯 (선택: 무료 mp3/wav 연결 시 우선 재생, 비우면 다크 신스 재생)")]
+    [SerializeField] private AudioClip footstepClip;
+    [SerializeField] private AudioClip manualPulseClip;
+    [SerializeField] private AudioClip chatEchoClip;
+    [SerializeField] private AudioClip dashClip;
+    [SerializeField] private AudioClip cubeSignalClip;
+    [SerializeField] private AudioClip empClip;
+    [SerializeField] private AudioClip overchargeSonarClip;
+    [SerializeField] private AudioClip sonarBlipClip;
 
     [Header("단독 미리보기 테스트 기본값")]
-    [Tooltip("외부에서 Initialize()를 호출하지 않고 씬에 직접 올려 Play할 때 사용할 기본 수치")]
     [SerializeField] private Color defaultColor = Color.cyan;
     [SerializeField] private float defaultMaxRadius = 12.0f;
     [SerializeField] private float defaultDuration = 1.6f;
@@ -88,6 +97,7 @@ public class EchoWave : MonoBehaviour
     private float peakLightIntensity;
     private float elapsedTime;
     private bool isInitialized = false;
+    private bool isVisualFinished = false;
 
     /// <summary>
     /// 에디터 Play 재시작 시 정적 이벤트와 사운드 캐시 참조를 안전하게 초기화합니다.
@@ -96,14 +106,14 @@ public class EchoWave : MonoBehaviour
     private static void ResetStaticState()
     {
         OnSoundEmitted = null;
-        clipFootstep = null;
-        clipSonarBlip = null;
-        clipCubeSignal = null;
-        clipDash = null;
-        clipEmp = null;
-        clipManualPulse = null;
-        clipChatEcho = null;
-        clipOverchargeSonar = null;
+        synthFootstep = null;
+        synthSonarBlip = null;
+        synthCubeSignal = null;
+        synthDash = null;
+        synthEmp = null;
+        synthManualPulse = null;
+        synthChatEcho = null;
+        synthOverchargeSonar = null;
         lastSonarBlipTime = -10f;
     }
 
@@ -148,13 +158,10 @@ public class EchoWave : MonoBehaviour
     /// 음파 생성 직후 색상, 확산 반경, 유지 시간, AI 경비 드론 감지 여부를 주입하여
     /// 파동 시각화·3D 효과음 재생·AI 소리 통보를 동시에 시작합니다.
     /// </summary>
-    /// <param name="color">플레이어 네온 코어 컬러</param>
-    /// <param name="targetRadius">최대 확산 반경 (발자국 3m, 큐브 5m, 대시 6m, EMP 8m, 펄스 12m, 채팅 15m, 소나 25m)</param>
-    /// <param name="lifeDuration">파동 유지 시간 (초)</param>
-    /// <param name="alertsAI">수동 펄스·채팅·대시 등 AI 드론 어그로를 유발하는 소리인지 여부</param>
     public void Initialize(Color color, float targetRadius, float lifeDuration, bool alertsAI)
     {
         isInitialized = true;
+        isVisualFinished = false;
         waveColor = color;
         maxRadius = Mathf.Max(startRadius + 0.5f, targetRadius);
         duration = Mathf.Max(0.2f, lifeDuration);
@@ -174,7 +181,7 @@ public class EchoWave : MonoBehaviour
         UpdateRingGeometry(startRadius, startRingWidth);
         ApplyVisualFade(1f);
 
-        // 비가시 AI 어그로 전달용(Color.black)이 아닐 때만 음파 종류별 3D 신스 효과음 재생
+        // 비가시 AI 어그로 전달용(Color.black)이 아닐 때만 음파 종류별 3D 효과음 재생
         if (enableEchoSound && waveColor.maxColorComponent > 0.05f)
         {
             PlayWaveSoundBySpec(targetRadius, alertsAI);
@@ -187,6 +194,16 @@ public class EchoWave : MonoBehaviour
     private void Update()
     {
         if (!isInitialized) return;
+
+        // 시각 효과가 끝났다면 잔향 사운드가 끊기지 않도록 재생 완료까지 대기한 뒤 안전 파괴
+        if (isVisualFinished)
+        {
+            if (audioSource == null || !audioSource.isPlaying)
+            {
+                Destroy(gameObject);
+            }
+            return;
+        }
 
         elapsedTime += Time.deltaTime;
         float progress = Mathf.Clamp01(elapsedTime / duration);
@@ -214,10 +231,17 @@ public class EchoWave : MonoBehaviour
             pointLight.intensity = peakLightIntensity * (fade * fade);
         }
 
-        // 5. 유지 시간 종료 시 오브젝트 자동 파괴
+        // 5. 시각 유지 시간 종료 시 링·광원 숨김 (외부 긴 음원이 재생 중이면 끝까지 재생 후 파괴)
         if (elapsedTime >= duration)
         {
-            Destroy(gameObject);
+            isVisualFinished = true;
+            lineRenderer.enabled = false;
+            if (pointLight != null) pointLight.enabled = false;
+
+            if (audioSource == null || !audioSource.isPlaying)
+            {
+                Destroy(gameObject);
+            }
         }
     }
 
@@ -270,19 +294,16 @@ public class EchoWave : MonoBehaviour
     }
 
     // =========================================================================
-    // 절차적(Procedural) 네온 신스 오디오 생성 및 3D 공간 재생
+    // 3D 공간 사운드 재생 (커스텀 AudioClip 우선 -> 다크 잔향 신스 자동 대체)
     // =========================================================================
 
-    /// <summary>
-    /// 탑다운 쿼터뷰 카메라 높이를 고려해 AudioSource의 3D 공간 감쇠 값을 설정합니다.
-    /// </summary>
     private void ConfigureAudioSource()
     {
         if (audioSource == null) return;
 
         audioSource.playOnAwake = false;
         audioSource.loop = false;
-        audioSource.spatialBlend = 0.65f; // 좌·우 방향감은 살리면서 카메라 높이에 의한 과도한 감쇠 방지
+        audioSource.spatialBlend = 0.45f; // 저음 따뜻함을 유지하면서 좌·우 거리감 확보
         audioSource.rolloffMode = AudioRolloffMode.Linear;
         audioSource.minDistance = minAudioDistance;
         audioSource.maxDistance = maxAudioDistance;
@@ -290,76 +311,76 @@ public class EchoWave : MonoBehaviour
     }
 
     /// <summary>
-    /// 음파의 확산 반경과 AI 경보 여부에 따라 가장 어울리는 합성 효과음을 선택해 재생합니다.
+    /// 음파 반경과 성격에 따라 커스텀 음원(연결된 경우) 또는 다크 잔향 합성음을 재생합니다.
     /// </summary>
     private void PlayWaveSoundBySpec(float targetRadius, bool alertsAI)
     {
         if (audioSource == null || masterVolume <= 0.001f) return;
 
-        EnsureSynthClipsCreated();
+        EnsureDarkSynthClipsCreated();
 
         AudioClip selectedClip;
         float relativeVolume;
-        float pitchJitter = 0.03f;
+        float pitchJitter = 0.025f;
 
         if (targetRadius >= 20.0f)
         {
-            // 오버차지 소나 (25m): 깊은 레이더 스캔 스윕
-            selectedClip = clipOverchargeSonar;
-            relativeVolume = 0.65f;
+            // 오버차지 소나 (25m)
+            selectedClip = (overchargeSonarClip != null) ? overchargeSonarClip : synthOverchargeSonar;
+            relativeVolume = 0.72f;
             pitchJitter = 0.01f;
         }
         else if (targetRadius >= 14.0f)
         {
-            // 채팅 / 외치기 음파 (15m): 넓은 화음 차임 핑
-            selectedClip = clipChatEcho;
-            relativeVolume = 0.58f;
+            // 채팅 / 외치기 음파 (15m)
+            selectedClip = (chatEchoClip != null) ? chatEchoClip : synthChatEcho;
+            relativeVolume = 0.62f;
             pitchJitter = 0.02f;
         }
         else if (targetRadius >= 10.0f)
         {
-            // 수동 펄스 (12m): 에코 시티 대표 맑은 소나 핑
-            selectedClip = clipManualPulse;
-            relativeVolume = 0.55f;
-            pitchJitter = 0.025f;
+            // 수동 펄스 (12m)
+            selectedClip = (manualPulseClip != null) ? manualPulseClip : synthManualPulse;
+            relativeVolume = 0.68f;
+            pitchJitter = 0.02f;
         }
         else if (targetRadius >= 7.0f && !alertsAI)
         {
-            // EMP 펄스 (8m): 저음 방전 + 전기 파열음
-            selectedClip = clipEmp;
-            relativeVolume = 0.65f;
+            // EMP 펄스 (8m)
+            selectedClip = (empClip != null) ? empClip : synthEmp;
+            relativeVolume = 0.74f;
             pitchJitter = 0.02f;
         }
         else if (targetRadius >= 5.5f && alertsAI)
         {
-            // 대시 음파 (6m): 사이버 공기 가속음
-            selectedClip = clipDash;
-            relativeVolume = 0.50f;
-            pitchJitter = 0.04f;
+            // 대시 음파 (6m)
+            selectedClip = (dashClip != null) ? dashClip : synthDash;
+            relativeVolume = 0.58f;
+            pitchJitter = 0.035f;
         }
         else if (targetRadius >= 4.5f)
         {
-            // 큐브 보유 신호 (5m): 은은한 황금빛 경고 비콘 핑
-            selectedClip = clipCubeSignal;
-            relativeVolume = 0.30f;
+            // 데이터 큐브 보유 신호 (5m)
+            selectedClip = (cubeSignalClip != null) ? cubeSignalClip : synthCubeSignal;
+            relativeVolume = 0.28f;
             pitchJitter = 0.015f;
         }
         else if (targetRadius > 3.4f)
         {
-            // 오버차지 소나 미니 위치 마커(3.8m ~ 4.0m): 동시 다발 재생 시 0.08초 쿨타임으로 피크 방지
+            // 오버차지 소나 미니 마커 (3.8~4.0m)
             if (Time.time - lastSonarBlipTime < 0.08f) return;
             lastSonarBlipTime = Time.time;
 
-            selectedClip = clipSonarBlip;
-            relativeVolume = 0.22f;
-            pitchJitter = 0.05f;
+            selectedClip = (sonarBlipClip != null) ? sonarBlipClip : synthSonarBlip;
+            relativeVolume = 0.24f;
+            pitchJitter = 0.04f;
         }
         else
         {
-            // 이동 발자국 (3m): 절제된 부드러운 저음 톡 소리
-            selectedClip = clipFootstep;
-            relativeVolume = 0.24f;
-            pitchJitter = 0.06f;
+            // 이동 발자국 (3m)
+            selectedClip = (footstepClip != null) ? footstepClip : synthFootstep;
+            relativeVolume = 0.30f;
+            pitchJitter = 0.07f;
         }
 
         if (selectedClip != null)
@@ -369,234 +390,304 @@ public class EchoWave : MonoBehaviour
         }
     }
 
-    /// <summary>
-    /// 8종의 절차적 신스 AudioClip을 최초 1회만 메모리에 합성하여 캐싱합니다.
-    /// </summary>
-    private static void EnsureSynthClipsCreated()
-    {
-        if (clipManualPulse != null) return;
+    // =========================================================================
+    // 다크 사이버펑크 잔향(Echo Tail) 신스 클립 합성기
+    // =========================================================================
 
-        clipFootstep = CreateFootstepClip();
-        clipSonarBlip = CreateSonarBlipClip();
-        clipCubeSignal = CreateCubeSignalClip();
-        clipDash = CreateDashClip();
-        clipEmp = CreateEmpClip();
-        clipManualPulse = CreateManualPulseClip();
-        clipChatEcho = CreateChatEchoClip();
-        clipOverchargeSonar = CreateOverchargeSonarClip();
+    private static void EnsureDarkSynthClipsCreated()
+    {
+        if (synthManualPulse != null) return;
+
+        synthFootstep = CreateDarkFootstepClip();
+        synthSonarBlip = CreateDarkSonarBlipClip();
+        synthCubeSignal = CreateDarkCubeSignalClip();
+        synthDash = CreateDarkDashClip();
+        synthEmp = CreateDarkEmpClip();
+        synthManualPulse = CreateDarkManualPulseClip();
+        synthChatEcho = CreateDarkChatEchoClip();
+        synthOverchargeSonar = CreateDarkOverchargeSonarClip();
     }
 
     /// <summary>
-    /// 1) 발자국: 155Hz -> 68Hz로 빠르게 떨어지는 부드러운 저음 탭
+    /// 1) 발자국: 묵직하고 절제된 아스팔트/금속 바닥 탭 + 미세 잔향
     /// </summary>
-    private static AudioClip CreateFootstepClip()
+    private static AudioClip CreateDarkFootstepClip()
     {
-        float length = 0.12f;
+        float length = 0.11f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
+        float[] dry = new float[samples];
+        System.Random rng = new System.Random(101);
         double phase = 0.0;
+        float lpNoise = 0f;
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float progress = t / length;
-            float freq = Mathf.Lerp(155f, 68f, progress);
+            float p = t / length;
+            float freq = Mathf.Lerp(105f, 44f, p);
             phase += (2.0 * Math.PI * freq) / SAMPLE_RATE;
 
-            float env = SmoothAttack(t, 0.005f) * Mathf.Exp(-t * 32f);
-            data[i] = (float)Math.Sin(phase) * env * 0.7f;
+            float white = (float)(rng.NextDouble() * 2.0 - 1.0);
+            lpNoise = Mathf.Lerp(lpNoise, white, 0.09f);
+
+            float bodyEnv = SmoothAttack(t, 0.004f) * Mathf.Exp(-t * 36f);
+            float gritEnv = SmoothAttack(t, 0.003f) * Mathf.Exp(-t * 55f);
+
+            dry[i] = ((float)Math.Sin(phase) * bodyEnv * 0.72f + lpNoise * gritEnv * 0.35f);
         }
 
-        return BuildAudioClip("Synth_Footstep", data);
+        float[] wet = AddDampedEchoTail(dry, 0.085f, 0.22f, 1);
+        return BuildAudioClip("DarkSynth_Footstep", wet);
     }
 
     /// <summary>
-    /// 2) 소나 보조 마커 블립: 1320Hz 고음 레이더 핍
+    /// 2) 수동 펄스(12m): 어두운 도시에 울려 퍼지는 잠수함/사이버 소나 핑 (E4 330Hz + B4 495Hz + 서브 110Hz + 3단 벽면 잔향)
     /// </summary>
-    private static AudioClip CreateSonarBlipClip()
+    private static AudioClip CreateDarkManualPulseClip()
     {
-        float length = 0.14f;
+        float length = 0.42f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
+        float[] dry = new float[samples];
+        double subPhase = 0.0;
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float env = SmoothAttack(t, 0.004f) * Mathf.Exp(-t * 24f);
-            float wave = Mathf.Sin(2f * Mathf.PI * 1320f * t);
-            data[i] = wave * env * 0.55f;
+            float subFreq = Mathf.Lerp(125f, 62f, t / length);
+            subPhase += (2.0 * Math.PI * subFreq) / SAMPLE_RATE;
+
+            float pingEnv = SmoothAttack(t, 0.012f) * Mathf.Exp(-t * 9.5f);
+            float subEnv = SmoothAttack(t, 0.008f) * Mathf.Exp(-t * 14f);
+
+            // 부드러운 저중음 소나 톤 (날카로운 고음 배제)
+            float core = Mathf.Sin(2f * Mathf.PI * 329.63f * t) * pingEnv * 0.55f;
+            float fifth = Mathf.Sin(2f * Mathf.PI * 493.88f * t) * pingEnv * 0.20f;
+            float subThump = (float)Math.Sin(subPhase) * subEnv * 0.42f;
+
+            dry[i] = Mathf.Clamp(core + fifth + subThump, -1f, 1f) * 0.78f;
         }
 
-        return BuildAudioClip("Synth_SonarBlip", data);
+        // 0.21초 간격으로 점점 먹먹해지며 사라지는 3단 도시 반사 메아리 적용
+        float[] wet = AddDampedEchoTail(dry, 0.21f, 0.42f, 3);
+        return BuildAudioClip("DarkSynth_ManualPulse", wet);
     }
 
     /// <summary>
-    /// 3) 큐브 보유 신호: 660Hz + 990Hz(완전 5도)의 맑은 황금빛 비콘음
+    /// 3) 채팅 / 외치기(15m): 사이버 무전 송신 펄스 + 묵직한 단조(Am9) 공명 화음 + 광역 잔향
     /// </summary>
-    private static AudioClip CreateCubeSignalClip()
+    private static AudioClip CreateDarkChatEchoClip()
     {
-        float length = 0.30f;
+        float length = 0.56f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
+        float[] dry = new float[samples];
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float env = SmoothAttack(t, 0.008f) * Mathf.Exp(-t * 11f);
-            float fundamental = Mathf.Sin(2f * Mathf.PI * 660f * t);
-            float fifth = Mathf.Sin(2f * Mathf.PI * 990f * t) * 0.45f;
-            data[i] = (fundamental + fifth) * env * 0.55f;
+
+            // A3(220Hz), C4(261.6Hz), E4(329.6Hz), B4(493.9Hz) 다크 사이버펑크 단조 패드 공명
+            float env1 = SmoothAttack(t, 0.018f) * Mathf.Exp(-t * 5.5f);
+            float t2 = Mathf.Max(0f, t - 0.045f);
+            float env2 = (t >= 0.045f) ? SmoothAttack(t2, 0.018f) * Mathf.Exp(-t2 * 6.0f) : 0f;
+
+            float root = Mathf.Sin(2f * Mathf.PI * 220.0f * t) * env1 * 0.42f;
+            float minorThird = Mathf.Sin(2f * Mathf.PI * 261.63f * t) * env1 * 0.30f;
+            float fifth = Mathf.Sin(2f * Mathf.PI * 329.63f * t2) * env2 * 0.26f;
+            float ninth = Mathf.Sin(2f * Mathf.PI * 493.88f * t2) * env2 * 0.14f;
+
+            dry[i] = Mathf.Clamp(root + minorThird + fifth + ninth, -1f, 1f) * 0.80f;
         }
 
-        return BuildAudioClip("Synth_CubeSignal", data);
+        float[] wet = AddDampedEchoTail(dry, 0.24f, 0.44f, 3);
+        return BuildAudioClip("DarkSynth_ChatEcho", wet);
     }
 
     /// <summary>
-    /// 4) 대시: 주파수 하강 스윕 + 부드러운 화이트 노이즈 필터 조합의 추진음
+    /// 4) 대시(6m): 공기 압축 저음 펀치 + 부드러운 저역 필터 바람 가속음
     /// </summary>
-    private static AudioClip CreateDashClip()
+    private static AudioClip CreateDarkDashClip()
     {
-        float length = 0.26f;
+        float length = 0.28f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
+        float[] dry = new float[samples];
         System.Random rng = new System.Random(2026);
         double phase = 0.0;
-        float filteredNoise = 0f;
+        float lp1 = 0f;
+        float lp2 = 0f;
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float progress = t / length;
-            float freq = Mathf.Lerp(540f, 130f, progress);
+            float p = t / length;
+
+            float freq = Mathf.Lerp(210f, 52f, Mathf.Pow(p, 0.7f));
             phase += (2.0 * Math.PI * freq) / SAMPLE_RATE;
 
-            // 단순 1차 저역통과 필터를 거쳐 거친 치찰음 대신 부드러운 바람 소리 생성
+            // 2단 저역통과 필터로 거친 잡음 대신 매끄러운 에어 부스트 질감 생성
             float white = (float)(rng.NextDouble() * 2.0 - 1.0);
-            filteredNoise = Mathf.Lerp(filteredNoise, white, 0.14f);
+            float cutoff = Mathf.Lerp(0.18f, 0.03f, p);
+            lp1 = Mathf.Lerp(lp1, white, cutoff);
+            lp2 = Mathf.Lerp(lp2, lp1, cutoff * 1.4f);
 
-            float env = SmoothAttack(t, 0.015f) * Mathf.Pow(1f - progress, 1.8f);
-            float tone = (float)Math.Sin(phase) * 0.45f;
-            data[i] = (tone + filteredNoise * 0.75f) * env * 0.75f;
+            float env = SmoothAttack(t, 0.012f) * Mathf.Pow(1f - p, 1.5f);
+            float punch = (float)Math.Sin(phase) * Mathf.Exp(-t * 18f) * 0.50f;
+            dry[i] = Mathf.Clamp((punch + lp2 * 1.4f) * env, -1f, 1f) * 0.82f;
         }
 
-        return BuildAudioClip("Synth_Dash", data);
+        float[] wet = AddDampedEchoTail(dry, 0.14f, 0.24f, 1);
+        return BuildAudioClip("DarkSynth_Dash", wet);
     }
 
     /// <summary>
-    /// 5) EMP 펄스: 저음 서브베이스 드롭(230Hz -> 42Hz) + 전자기 링 모듈레이션
+    /// 5) 큐브 보유 신호(5m): 귀에 거슬리지 않는 은은한 저중음 크리스탈 펄스 (D4 293.7Hz + A4 440Hz)
     /// </summary>
-    private static AudioClip CreateEmpClip()
+    private static AudioClip CreateDarkCubeSignalClip()
     {
-        float length = 0.58f;
+        float length = 0.34f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
-        double bassPhase = 0.0;
+        float[] dry = new float[samples];
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float progress = t / length;
-
-            float bassFreq = Mathf.Lerp(230f, 42f, Mathf.Pow(progress, 0.65f));
-            bassPhase += (2.0 * Math.PI * bassFreq) / SAMPLE_RATE;
-
-            float bass = (float)Math.Sin(bassPhase);
-            // 전자기 간섭 느낌의 고주파 링 모듈레이션 (초반 0.28초 강조)
-            float electric = Mathf.Sin(2f * Mathf.PI * 720f * t) *
-                             Mathf.Sin(2f * Mathf.PI * 34f * t) *
-                             Mathf.Exp(-t * 9f);
-
-            float env = SmoothAttack(t, 0.006f) * Mathf.Exp(-t * 4.5f);
-            data[i] = Mathf.Clamp((bass * 0.75f + electric * 0.40f) * env, -1f, 1f) * 0.8f;
+            float env = SmoothAttack(t, 0.025f) * Mathf.Exp(-t * 8.5f);
+            float w1 = Mathf.Sin(2f * Mathf.PI * 293.66f * t) * 0.45f;
+            float w2 = Mathf.Sin(2f * Mathf.PI * 440.00f * t) * 0.25f;
+            dry[i] = (w1 + w2) * env * 0.65f;
         }
 
-        return BuildAudioClip("Synth_EMP", data);
+        float[] wet = AddDampedEchoTail(dry, 0.17f, 0.30f, 2);
+        return BuildAudioClip("DarkSynth_CubeSignal", wet);
     }
 
     /// <summary>
-    /// 6) 수동 펄스(12m): 에코 시티 대표 맑은 소나 핑 (880Hz 기본파 + 1760Hz 배음 잔향)
+    /// 6) EMP 펄스(8m): 전력이 끊기는 듯한 깊은 서브베이스 드롭(185Hz -> 30Hz) + 억제된 전기 방전음
     /// </summary>
-    private static AudioClip CreateManualPulseClip()
+    private static AudioClip CreateDarkEmpClip()
     {
         float length = 0.62f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
+        float[] dry = new float[samples];
+        System.Random rng = new System.Random(777);
+        double bassPhase = 0.0;
+        float lpNoise = 0f;
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float envMain = SmoothAttack(t, 0.008f) * Mathf.Exp(-t * 6.5f);
-            float envHarm = SmoothAttack(t, 0.004f) * Mathf.Exp(-t * 14f);
+            float p = t / length;
 
-            float mainWave = Mathf.Sin(2f * Mathf.PI * 880f * t) * envMain;
-            float harmonic = Mathf.Sin(2f * Mathf.PI * 1760f * t) * envHarm * 0.32f;
-            float sub = Mathf.Sin(2f * Mathf.PI * 440f * t) * envMain * 0.18f;
+            float bassFreq = Mathf.Lerp(185f, 30f, Mathf.Pow(p, 0.55f));
+            bassPhase += (2.0 * Math.PI * bassFreq) / SAMPLE_RATE;
 
-            data[i] = (mainWave + harmonic + sub) * 0.62f;
+            float white = (float)(rng.NextDouble() * 2.0 - 1.0);
+            lpNoise = Mathf.Lerp(lpNoise, white, 0.15f);
+
+            // 부드러운 소프트 클리핑으로 묵직한 사이버펑크 베이스 타격감 강화
+            float bass = (float)Math.Tanh(Math.Sin(bassPhase) * 1.6);
+            float crackle = lpNoise * Mathf.Abs(Mathf.Sin(2f * Mathf.PI * 22f * t)) * Mathf.Exp(-t * 11f) * 0.45f;
+            float env = SmoothAttack(t, 0.006f) * Mathf.Exp(-t * 3.8f);
+
+            dry[i] = Mathf.Clamp((bass * 0.72f + crackle) * env, -1f, 1f) * 0.85f;
         }
 
-        return BuildAudioClip("Synth_ManualPulse", data);
+        float[] wet = AddDampedEchoTail(dry, 0.22f, 0.32f, 2);
+        return BuildAudioClip("DarkSynth_EMP", wet);
     }
 
     /// <summary>
-    /// 7) 채팅 / 외치기(15m): C5 - E5 - C6 3화음이 순차적으로 울려 퍼지는 광역 공명 차임
+    /// 7) 오버차지 소나(25m): 깊은 저음 레이더 스캔 스윕(130Hz -> 340Hz) + 광활한 다중 메아리
     /// </summary>
-    private static AudioClip CreateChatEchoClip()
+    private static AudioClip CreateDarkOverchargeSonarClip()
     {
-        float length = 0.76f;
+        float length = 0.78f;
         int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
-
-        for (int i = 0; i < samples; i++)
-        {
-            float t = i / (float)SAMPLE_RATE;
-
-            float n1 = Mathf.Sin(2f * Mathf.PI * 523.25f * t) * SmoothAttack(t, 0.008f) * Mathf.Exp(-t * 5.2f);
-            float t2 = Mathf.Max(0f, t - 0.035f);
-            float n2 = (t >= 0.035f)
-                ? Mathf.Sin(2f * Mathf.PI * 659.25f * t2) * SmoothAttack(t2, 0.008f) * Mathf.Exp(-t2 * 5.8f)
-                : 0f;
-            float t3 = Mathf.Max(0f, t - 0.07f);
-            float n3 = (t >= 0.07f)
-                ? Mathf.Sin(2f * Mathf.PI * 1046.50f * t3) * SmoothAttack(t3, 0.008f) * Mathf.Exp(-t3 * 6.4f)
-                : 0f;
-
-            data[i] = (n1 * 0.45f + n2 * 0.38f + n3 * 0.32f) * 0.72f;
-        }
-
-        return BuildAudioClip("Synth_ChatEcho", data);
-    }
-
-    /// <summary>
-    /// 8) 오버차지 소나(25m): 저음에서 고음으로 상승 스캔(320Hz -> 740Hz) 후 잔향이 퍼지는 광역 레이더음
-    /// </summary>
-    private static AudioClip CreateOverchargeSonarClip()
-    {
-        float length = 0.92f;
-        int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
-        float[] data = new float[samples];
+        float[] dry = new float[samples];
         double phase = 0.0;
 
         for (int i = 0; i < samples; i++)
         {
             float t = i / (float)SAMPLE_RATE;
-            float progress = t / length;
+            float p = t / length;
 
-            float sweepFreq = Mathf.Lerp(320f, 740f, Mathf.SmoothStep(0f, 1f, Mathf.Min(1f, progress * 1.4f)));
-            phase += (2.0 * Math.PI * sweepFreq) / SAMPLE_RATE;
+            float freq = Mathf.Lerp(130f, 340f, Mathf.SmoothStep(0f, 1f, Mathf.Min(1f, p * 1.35f)));
+            phase += (2.0 * Math.PI * freq) / SAMPLE_RATE;
 
-            float env = SmoothAttack(t, 0.02f) * Mathf.Exp(-t * 3.6f);
-            float shimmer = Mathf.Sin(2f * Mathf.PI * 1110f * t) * SmoothAttack(t, 0.05f) * Mathf.Exp(-t * 4.8f) * 0.28f;
+            float env = SmoothAttack(t, 0.03f) * Mathf.Exp(-t * 3.8f);
+            float sub = Mathf.Sin(2f * Mathf.PI * 82.41f * t) * SmoothAttack(t, 0.02f) * Mathf.Exp(-t * 4.5f) * 0.38f;
+            float sweep = (float)Math.Sin(phase) * env * 0.56f;
 
-            data[i] = ((float)Math.Sin(phase) * env * 0.65f + shimmer) * 0.78f;
+            dry[i] = Mathf.Clamp(sweep + sub, -1f, 1f) * 0.82f;
         }
 
-        return BuildAudioClip("Synth_OverchargeSonar", data);
+        float[] wet = AddDampedEchoTail(dry, 0.28f, 0.46f, 3);
+        return BuildAudioClip("DarkSynth_OverchargeSonar", wet);
     }
 
     /// <summary>
-    /// 파형 시작부의 스피커 팝/클릭 잡음을 막기 위한 짧은 페이드인 곡선입니다.
+    /// 8) 소나 보조 마커 블립: 낮고 세련된 520Hz 단발 레이더 확인음
     /// </summary>
+    private static AudioClip CreateDarkSonarBlipClip()
+    {
+        float length = 0.14f;
+        int samples = Mathf.RoundToInt(SAMPLE_RATE * length);
+        float[] dry = new float[samples];
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)SAMPLE_RATE;
+            float env = SmoothAttack(t, 0.008f) * Mathf.Exp(-t * 22f);
+            dry[i] = Mathf.Sin(2f * Mathf.PI * 520f * t) * env * 0.5f;
+        }
+
+        float[] wet = AddDampedEchoTail(dry, 0.12f, 0.25f, 1);
+        return BuildAudioClip("DarkSynth_SonarBlip", wet);
+    }
+
+    /// <summary>
+    /// [잔향 필터] 원음(dry) 뒤에 벽에 부딪혀 점점 어둡고 작게 되돌아오는 에코(Echo Tail)를 합성합니다.
+    /// </summary>
+    private static float[] AddDampedEchoTail(float[] dry, float delaySeconds, float decayFactor, int tapCount)
+    {
+        int delaySamples = Mathf.Max(1, Mathf.RoundToInt(SAMPLE_RATE * delaySeconds));
+        int totalLength = dry.Length + delaySamples * tapCount;
+        float[] output = new float[totalLength];
+
+        Array.Copy(dry, output, dry.Length);
+
+        float[] tapBuffer = (float[])dry.Clone();
+        float gain = decayFactor;
+
+        for (int tap = 1; tap <= tapCount; tap++)
+        {
+            // 반사될 때마다 고주파를 부드럽게 깎아(저역통과) 실제 어두운 공간 잔향 질감 구현
+            float lpState = 0f;
+            for (int i = 0; i < tapBuffer.Length; i++)
+            {
+                lpState = Mathf.Lerp(lpState, tapBuffer[i], 0.28f);
+                tapBuffer[i] = lpState;
+
+                int targetIdx = i + delaySamples * tap;
+                if (targetIdx < totalLength)
+                {
+                    output[targetIdx] = Mathf.Clamp(output[targetIdx] + tapBuffer[i] * gain, -0.98f, 0.98f);
+                }
+            }
+
+            gain *= decayFactor;
+        }
+
+        // 클립 끝부분 20ms를 부드럽게 0으로 내려 틱 잡음 차단
+        int fadeSamples = Mathf.Min(totalLength, Mathf.RoundToInt(SAMPLE_RATE * 0.02f));
+        for (int i = 0; i < fadeSamples; i++)
+        {
+            int idx = totalLength - 1 - i;
+            output[idx] *= (i / (float)fadeSamples);
+        }
+
+        return output;
+    }
+
     private static float SmoothAttack(float time, float attackDuration)
     {
         if (attackDuration <= 0f) return 1f;
@@ -612,7 +703,6 @@ public class EchoWave : MonoBehaviour
 
     private void OnDestroy()
     {
-        // 동적 생성한 머티리얼 인스턴스를 명시적으로 해제해 메모리 누수 방지
         if (runtimeRingMaterial != null)
         {
             Destroy(runtimeRingMaterial);
