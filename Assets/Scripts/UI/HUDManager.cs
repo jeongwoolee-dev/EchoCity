@@ -40,13 +40,13 @@ public class HUDManager : MonoBehaviourPunCallbacks
     [SerializeField] private TMP_Text itemNameText;
     [SerializeField] private TMP_Text itemStatusText;
 
-    [Header("4. 대기실 전용 오버레이 (M5-5에서 연결)")]
+    [Header("4. 대기실 전용 오버레이")]
     [SerializeField] private GameObject waitingOverlayRoot;
     [SerializeField] private TMP_Text waitingRoomInfoText;
     [SerializeField] private TMP_Text waitingGuideText;
     [SerializeField] private Button startGameButton;
 
-    [Header("5. 결과창 패널 (M5-5에서 연결)")]
+    [Header("5. 결과창 패널")]
     [SerializeField] private GameObject resultPanelRoot;
     [SerializeField] private TMP_Text resultWinnerText;
     [SerializeField] private TMP_Text resultStandingsText;
@@ -54,10 +54,15 @@ public class HUDManager : MonoBehaviourPunCallbacks
     [SerializeField] private Button returnToWaitingButton;
     [SerializeField] private Button leaveToLobbyButton;
 
-    // === 내부 참조 캐시 ===
+    // === 내부 참조 및 네트워크 상태 변화 감지용 캐시 ===
     private PlayerController localPlayerController;
     private EchoEmitter localEchoEmitter;
     private bool isSubscribedToGameManager = false;
+
+    // 비방장 씬 동기화 직후 PhotonNetwork.InRoom / PlayerCount / IsMasterClient 변화를 즉시 포착하기 위한 캐시
+    private bool lastSyncedInRoom = false;
+    private int lastSyncedPlayerCount = -1;
+    private bool lastSyncedIsMaster = false;
 
     /// <summary>
     /// 에디터 Play 재시작 시 정적 싱글톤 참조를 초기화합니다.
@@ -82,22 +87,52 @@ public class HUDManager : MonoBehaviourPunCallbacks
     {
         BindButtons();
         ResetItemSlotUI();
+
+        // 비방장이 방 동기화를 끝내기 전 찰나에 [게임 시작] 버튼이 잘못 노출되지 않도록 기본 숨김 처리
+        if (startGameButton != null)
+        {
+            startGameButton.gameObject.SetActive(false);
+        }
+
         SubscribeGameManagerEvents();
         RefreshAllUIImmediate();
     }
 
     private void Update()
     {
-        // GameManager가 늦게 초기화되는 경우를 대비해 안전 구독
+        // 1. GameManager가 늦게 초기화되는 경우를 대비해 안전 구독
         SubscribeGameManagerEvents();
 
-        // 1. 우하단 [Space] 펄스 · [Shift] 대시 원형 쿨타임 실시간 갱신
+        // 2. 씬 전환 직후 방 입장 상태·접속 인원·방장 권한이 확정되면 대기실 UI와 스코어보드를 즉시 갱신
+        SyncNetworkRoomStateIfChanged();
+
+        // 3. 우하단 [Space] 펄스 · [Shift] 대시 원형 쿨타임 실시간 갱신
         UpdateSkillCooldownSlots();
 
-        // 2. 결과창 표시 중 5초 자동 복귀 카운트다운 갱신
+        // 4. 결과창 표시 중 5초 자동 복귀 카운트다운 갱신
         if (GameManager.Instance != null && GameManager.Instance.CurrentState == GameState.Result)
         {
             UpdateResultCountdownText();
+        }
+    }
+
+    /// <summary>
+    /// Photon 방 입장 완료, 인원 증감, 방장 여부 변화가 감지되면 즉시 대기실 오버레이와 스코어보드를 다시 그립니다.
+    /// </summary>
+    private void SyncNetworkRoomStateIfChanged()
+    {
+        bool inRoom = PhotonNetwork.InRoom && PhotonNetwork.CurrentRoom != null;
+        int playerCount = inRoom ? PhotonNetwork.CurrentRoom.PlayerCount : -1;
+        bool isMaster = inRoom && PhotonNetwork.IsMasterClient;
+
+        if (inRoom != lastSyncedInRoom || playerCount != lastSyncedPlayerCount || isMaster != lastSyncedIsMaster)
+        {
+            lastSyncedInRoom = inRoom;
+            lastSyncedPlayerCount = playerCount;
+            lastSyncedIsMaster = isMaster;
+
+            RefreshWaitingRoomOverlay();
+            RefreshScoreboard();
         }
     }
 
@@ -376,7 +411,16 @@ public class HUDManager : MonoBehaviourPunCallbacks
     private void RefreshWaitingRoomOverlay()
     {
         if (!PhotonNetwork.InRoom || PhotonNetwork.CurrentRoom == null || GameManager.Instance == null)
+        {
+            // 아직 방 정보 동기화 중이면 버튼을 숨기고 대기 문구를 표시
+            if (startGameButton != null)
+                startGameButton.gameObject.SetActive(false);
+
+            if (waitingRoomInfoText != null)
+                waitingRoomInfoText.text = "방 정보 동기화 중...";
+
             return;
+        }
 
         int currentPlayers = PhotonNetwork.CurrentRoom.PlayerCount;
         int maxPlayers = PhotonNetwork.CurrentRoom.MaxPlayers;
@@ -482,6 +526,12 @@ public class HUDManager : MonoBehaviourPunCallbacks
     // =========================================================================
     // Photon 네트워크 입장·퇴장·방장 위임 콜백 (대기실 UI 즉시 갱신)
     // =========================================================================
+
+    public override void OnJoinedRoom()
+    {
+        RefreshWaitingRoomOverlay();
+        RefreshScoreboard();
+    }
 
     public override void OnPlayerEnteredRoom(Player newPlayer)
     {
