@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 using UnityEngine.UI;
 using TMPro;
@@ -8,8 +9,9 @@ using Hashtable = ExitGames.Client.Photon.Hashtable; // System.Collections.Hasht
 /// <summary>
 /// [역할] 로비 씬(01_LobbyScene)에서 Photon 마스터 서버 접속,
 /// 플레이어 닉네임 및 아바타 커스터마이징(컬러 6종·장식 3종) 저장과 CustomProperties 동기화,
-/// 방 생성/입장/빠른 참가 처리를 총괄하는 네트워크 매니저입니다.
+/// 방 생성/입장/빠른 참가 처리, 그리고 로비 전용 배경음(BGM) 재생을 총괄하는 네트워크 매니저입니다.
 /// </summary>
+[RequireComponent(typeof(AudioSource))]
 public class LobbyManager : MonoBehaviourPunCallbacks
 {
     // === 게임 버전 및 방 규칙 상수 ===
@@ -22,6 +24,10 @@ public class LobbyManager : MonoBehaviourPunCallbacks
     private const string PREF_TOTAL_WINS_KEY = "EchoCity_TotalWins";
     private const string PREF_TOTAL_CUBES_KEY = "EchoCity_TotalCubes";
 
+    // === 절차적 로비 앰비언트 BGM 캐시 (씬 재방문 시 재합성 끊김 방지) ===
+    private const int BGM_SAMPLE_RATE = 44100;
+    private static AudioClip synthLobbyBgmClip;
+
     [Header("좌측 패널 UI (닉네임 · 커스터마이징 · 전적)")]
     [Tooltip("플레이어 닉네임 입력창")]
     [SerializeField] private TMP_InputField nicknameInput;
@@ -32,7 +38,7 @@ public class LobbyManager : MonoBehaviourPunCallbacks
     [Tooltip("아바타 머리 장식 선택 버튼 3개 (순서: 헤일로, 안테나, 뿔)")]
     [SerializeField] private Button[] accessoryButtons;
 
-    [Tooltip("내 누적 전적 표시 텍스트 (M6 RankStorage와 동일 키 연동)")]
+    [Tooltip("내 누적 전적 표시 텍스트 (RankStorage와 동일 키 연동)")]
     [SerializeField] private TMP_Text statsText;
 
     [Header("중앙 3D 회전 미리보기")]
@@ -55,14 +61,51 @@ public class LobbyManager : MonoBehaviourPunCallbacks
     [Tooltip("Photon 서버 연결 및 오류 상태 안내 텍스트")]
     [SerializeField] private TMP_Text statusText;
 
-    // 현재 선택 중인 아바타 커스터마이징 인덱스
+    [Header("로비 배경음(BGM) 설정")]
+    [Tooltip("로비 배경음을 재생할지 여부")]
+    [SerializeField] private bool enableLobbyBgm = true;
+
+    [Tooltip("커스텀 로비 BGM 음원 (mp3/wav 드래그 연결 시 우선 재생, 비우면 내장 다크 네온 앰비언트 재생)")]
+    [SerializeField] private AudioClip lobbyBgmClip;
+
+    [Tooltip("로비 BGM 목표 볼륨 (0.0 ~ 1.0)")]
+    [Range(0f, 1f)]
+    [SerializeField] private float lobbyBgmVolume = 0.42f;
+
+    [Tooltip("로비 진입 시 BGM이 부드럽게 커지는 페이드인 시간 (초)")]
+    [SerializeField] private float bgmFadeInDuration = 1.6f;
+
+    // === 내부 실행 상태 ===
     private int selectedColorIdx = 0;
     private int selectedAccIdx = 0;
+
+    private AudioSource bgmAudioSource;
+    private float bgmFadeElapsed = 0f;
+    private bool isBgmFadingIn = false;
+
+    /// <summary>
+    /// 에디터 Play 재시작 시 정적 합성 클립 캐시를 안전하게 초기화합니다.
+    /// </summary>
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void ResetStaticBgmCache()
+    {
+        synthLobbyBgmClip = null;
+    }
 
     private void Awake()
     {
         // 방장(MasterClient)이 씬을 이동할 때 같은 방의 다른 참가자도 자동으로 같은 씬을 로드하도록 설정
         PhotonNetwork.AutomaticallySyncScene = true;
+
+        // 로비 배경음 전용 2D AudioSource 확보 및 초기 설정
+        bgmAudioSource = GetComponent<AudioSource>();
+        if (bgmAudioSource == null)
+        {
+            bgmAudioSource = gameObject.AddComponent<AudioSource>();
+        }
+        bgmAudioSource.playOnAwake = false;
+        bgmAudioSource.loop = true;
+        bgmAudioSource.spatialBlend = 0f; // 배경음이므로 거리 감쇠 없는 2D 스테레오 출력
     }
 
     private void Start()
@@ -73,7 +116,10 @@ public class LobbyManager : MonoBehaviourPunCallbacks
         // 2. 저장된 닉네임, 커스터마이징, 전적 불러오기 및 UI 반영
         LoadSavedPlayerData();
 
-        // 3. 서버 연결 상태 확인 후 접속 시작
+        // 3. 로비 배경음 페이드인 재생 시작
+        StartLobbyBgm();
+
+        // 4. 서버 연결 상태 확인 후 접속 시작
         SetRoomButtonsInteractable(false);
 
         if (PhotonNetwork.IsConnectedAndReady)
@@ -89,6 +135,102 @@ public class LobbyManager : MonoBehaviourPunCallbacks
             PhotonNetwork.ConnectUsingSettings();
         }
     }
+
+    private void Update()
+    {
+        // 로비 진입 시 BGM 볼륨을 0에서 목표 볼륨까지 부드럽게 페이드인
+        if (isBgmFadingIn && bgmAudioSource != null)
+        {
+            bgmFadeElapsed += Time.unscaledDeltaTime;
+            float t = (bgmFadeInDuration > 0.01f) ? Mathf.Clamp01(bgmFadeElapsed / bgmFadeInDuration) : 1f;
+            bgmAudioSource.volume = Mathf.Lerp(0f, lobbyBgmVolume, t);
+
+            if (t >= 1f)
+            {
+                isBgmFadingIn = false;
+            }
+        }
+    }
+
+    // =========================================================================
+    // 로비 배경음(BGM) 재생 및 다크 네온 앰비언트 합성기
+    // =========================================================================
+
+    /// <summary>
+    /// 커스텀 BGM 음원(우선) 또는 무이음매(Seamless) 다크 네온 앰비언트 패드를 루프 재생합니다.
+    /// </summary>
+    private void StartLobbyBgm()
+    {
+        if (!enableLobbyBgm || bgmAudioSource == null) return;
+
+        AudioClip clipToPlay = lobbyBgmClip;
+        if (clipToPlay == null)
+        {
+            if (synthLobbyBgmClip == null)
+            {
+                synthLobbyBgmClip = CreateSeamlessLobbyAmbientClip();
+            }
+            clipToPlay = synthLobbyBgmClip;
+        }
+
+        if (clipToPlay == null) return;
+
+        bgmAudioSource.clip = clipToPlay;
+        bgmAudioSource.volume = 0f;
+        bgmAudioSource.loop = true;
+        bgmAudioSource.Play();
+
+        bgmFadeElapsed = 0f;
+        isBgmFadingIn = true;
+    }
+
+    /// <summary>
+    /// [절차적 BGM] 모든 주파수를 8.0초 루프 주기의 정수 배수로 설계하여
+    /// 끝부분 틱 잡음 없이 무한 반복되는 몽환적 사이버펑크 로비 앰비언트(Am9)를 합성합니다.
+    /// </summary>
+    private static AudioClip CreateSeamlessLobbyAmbientClip()
+    {
+        const float loopDuration = 8.0f; // 기본 주파수 단위: 1 / 8.0 = 0.125 Hz
+        int totalSamples = Mathf.RoundToInt(BGM_SAMPLE_RATE * loopDuration);
+        float[] data = new float[totalSamples];
+
+        for (int i = 0; i < totalSamples; i++)
+        {
+            float t = i / (float)BGM_SAMPLE_RATE;
+
+            // 느리게 숨 쉬듯 변하는 패드 호흡 LFO (8초 동안 정확히 1회·2회 순환)
+            float slowBreath = 0.55f + 0.45f * Mathf.Sin(2f * Mathf.PI * 0.125f * t - Mathf.PI * 0.5f);
+            float shimmerLfo = 0.60f + 0.40f * Mathf.Sin(2f * Mathf.PI * 0.25f * t);
+
+            // 1. 깊은 네온 도시 베이스 드론 (A1 55Hz + A2 110Hz)
+            float subDrone =
+                Mathf.Sin(2f * Mathf.PI * 55.0f * t) * 0.34f +
+                Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.18f;
+
+            // 2. 차분한 사이버펑크 단조 패드 (E3 165Hz, B3 247Hz, C4 261.625Hz, E4 329.625Hz)
+            float pad =
+                Mathf.Sin(2f * Mathf.PI * 165.0f * t) * 0.16f * slowBreath +
+                Mathf.Sin(2f * Mathf.PI * 247.0f * t) * 0.09f * shimmerLfo +
+                Mathf.Sin(2f * Mathf.PI * 261.625f * t) * 0.11f * slowBreath +
+                Mathf.Sin(2f * Mathf.PI * 329.625f * t) * 0.06f * (1f - slowBreath * 0.5f);
+
+            // 3. 2초 간격으로 은은하게 울리는 저음 맥박 펄스 (8초 동안 정확히 4박자)
+            float beatLocal = t % 2.0f;
+            float pulseEnv = Mathf.Clamp01(beatLocal / 0.08f) * Mathf.Exp(-beatLocal * 2.8f);
+            float pulseTone = Mathf.Sin(2f * Mathf.PI * 110.0f * t) * pulseEnv * 0.14f;
+
+            float mixed = (subDrone + pad + pulseTone) * 0.72f;
+            data[i] = (float)Math.Tanh(mixed); // 부드러운 아날로그 새추레이션으로 클리핑 방지
+        }
+
+        AudioClip clip = AudioClip.Create("DarkSynth_LobbyAmbient", totalSamples, 1, BGM_SAMPLE_RATE, false);
+        clip.SetData(data, 0);
+        return clip;
+    }
+
+    // =========================================================================
+    // UI 바인딩 · 프로필 로드 · 커스터마이징
+    // =========================================================================
 
     /// <summary>
     /// Inspector에 연결된 모든 UI 버튼에 클릭 리스너를 등록합니다.
