@@ -60,6 +60,13 @@ MonoBehaviour:
   - RPC_TransferCubeOnSteal
   - RPC_RequestEMPFreeze
   - RPC_SyncDroneState
+  - RPC_AlertDronesFromSonar
+  - RPC_ConfirmPickupItem
+  - RPC_ExecuteEmpPulse
+  - RPC_NotifyEmpResult
+  - RPC_RemoveGroundItem
+  - RPC_RequestPickupItem
+  - RPC_SpawnGroundItem
   DisableAutoOpenWizard: 1
   ShowSettings: 1
   DevRegionSetOnce: 0
