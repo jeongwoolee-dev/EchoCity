@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Rendering;
 using Photon.Pun;
 using Photon.Realtime;
 using Hashtable = ExitGames.Client.Photon.Hashtable; // System.Collections.Hashtable 충돌 방지
@@ -11,7 +12,7 @@ using Hashtable = ExitGames.Client.Photon.Hashtable; // System.Collections.Hasht
 public enum GameState
 {
     WaitingRoom = 0, // 3D 네온 대기 광장 (밝은 조명, 자유 이동·채팅·음파 테스트)
-    Playing = 1,     // 본 경기 진행 중 (암전 조명, 180초 제한, 큐브 쟁탈 및 AI 드론 활성)
+    Playing = 1,     // 본 경기 진행 중 (완전 암전, 180초 제한, 큐브 쟁탈 및 AI 드론 활성)
     Result = 2       // 경기 결과 정산 (우승자·전적 표시 후 대기 광장 복귀)
 }
 
@@ -34,7 +35,8 @@ public class PlayerMatchResult
 /// [역할] 방장(MasterClient) 단일 권한으로 경기 상태, 180초 타이머, 참가자별 점수·강탈 수,
 /// 5점 선승 및 동점자(큐브 보유 → 강탈 수 → 공동 우승) 판정을 계산하고,
 /// Room.CustomProperties와 PhotonView.RPC를 통해 모든 클라이언트와 동기화하는 핵심 매니저입니다.
-/// 또한 상태별 BGM 크로스페이드(대기 광장 / 본 경기 암전 / 결과 정산)와 경기 이벤트 효과음을 함께 제어합니다.
+/// 또한 상태별 완전 암전 조명(Directional + Ambient + Reflection + Camera 배경) 전환,
+/// 상태별 BGM 크로스페이드, 경기 이벤트 효과음을 함께 제어합니다.
 /// </summary>
 [RequireComponent(typeof(PhotonView))]
 public class GameManager : MonoBehaviourPunCallbacks
@@ -53,7 +55,7 @@ public class GameManager : MonoBehaviourPunCallbacks
     private static AudioClip synthMatchEndSfx;
 
     /// <summary>
-    /// 씬 내 타 스크립트(CubeManager, PortalZone, HUDManager, GuardDroneAI)에서 빠르게 접근하기 위한 싱글톤 참조
+    /// 씬 내 타 스크립트(CubeManager, PortalZone, HUDManager, GuardDroneAI, EchoEmitter)에서 접근하기 위한 싱글톤 참조
     /// </summary>
     public static GameManager Instance { get; private set; }
 
@@ -74,18 +76,30 @@ public class GameManager : MonoBehaviourPunCallbacks
     [SerializeField] private bool autoReturnToWaitingRoom = true;
     [SerializeField] private float resultReturnCountdown = 5.0f;
 
-    [Header("조명 전환 연출 (기획서 5.1 · 8.1 기준)")]
+    [Header("조명 및 완전 암전 연출 (기획서 3.2 · 5.1 기준)")]
     [Tooltip("씬의 Directional Light를 드래그 연결 (비우면 자동 탐색)")]
     [SerializeField] private Light mainDirectionalLight;
 
-    [Tooltip("대기 광장 조명 밝기")]
+    [Tooltip("대기 광장 Directional Light 밝기")]
     [SerializeField] private float waitingLightIntensity = 1.0f;
 
-    [Tooltip("본 경기 암전 조명 밝기 (기획서 기준 0.05 이하)")]
-    [SerializeField] private float playingLightIntensity = 0.05f;
+    [Tooltip("본 경기 완전 암전 Directional Light 밝기 (0 = 완전 소등, 음파 빛만 지형 노출)")]
+    [SerializeField] private float playingLightIntensity = 0.0f;
 
-    [Tooltip("결과 정산 화면 조명 밝기")]
+    [Tooltip("결과 정산 화면 Directional Light 밝기")]
     [SerializeField] private float resultLightIntensity = 0.55f;
+
+    [Tooltip("대기 광장 환경광 색상 (밝은 네온 도시 톤)")]
+    [SerializeField] private Color waitingAmbientColor = new Color(0.28f, 0.33f, 0.45f);
+
+    [Tooltip("본 경기 환경광 색상 (기획서 3.2: Ambient Light = Black)")]
+    [SerializeField] private Color playingAmbientColor = Color.black;
+
+    [Tooltip("결과 정산 환경광 색상")]
+    [SerializeField] private Color resultAmbientColor = new Color(0.16f, 0.20f, 0.28f);
+
+    [Tooltip("대기 광장 카메라 배경색")]
+    [SerializeField] private Color waitingCameraBackground = new Color(0.05f, 0.07f, 0.13f);
 
     [Header("개발 단계 테스트 단축키 (방장 전용)")]
     [Tooltip("체크 시 방장이 F9(경기 시작), F10(대기 광장 복귀) 키로 상태 전환 테스트 가능")]
@@ -126,7 +140,7 @@ public class GameManager : MonoBehaviourPunCallbacks
     [Range(0f, 1f)]
     [SerializeField] private float eventSfxVolume = 0.68f;
 
-    // === 외부 시스템(HUDManager, CubeManager, GuardDroneAI, RankStorage) 구독용 이벤트 ===
+    // === 외부 시스템(HUDManager, CubeManager, GuardDroneAI, RankStorage, EchoEmitter) 구독용 이벤트 ===
     public event Action<GameState> OnGameStateChanged;
     public event Action<float> OnTimerUpdated;
     public event Action OnScoresUpdated;
@@ -209,7 +223,7 @@ public class GameManager : MonoBehaviourPunCallbacks
             }
         }
 
-        // BGM 크로스페이드용 2채널 + 이벤트 효과음 1채널을 코드로 자동 생성 (에디터 수동 연결 불필요)
+        // BGM 크로스페이드용 2채널 + 이벤트 효과음 1채널을 코드로 자동 생성
         InitializeRuntimeAudioSources();
     }
 
@@ -283,7 +297,6 @@ public class GameManager : MonoBehaviourPunCallbacks
     {
         if (syncedRoundEndNetworkTime > 0d)
         {
-            // 모든 클라이언트가 Photon 서버 공통 시계(PhotonNetwork.Time) 기준으로 오차 없이 남은 시간 계산
             remainingTime = Mathf.Max(0f, (float)(syncedRoundEndNetworkTime - PhotonNetwork.Time));
         }
         else
@@ -295,7 +308,6 @@ public class GameManager : MonoBehaviourPunCallbacks
 
         if (!PhotonNetwork.IsMasterClient) return;
 
-        // 5초마다 타이머 미세 보정 브로드캐스트
         timerSyncBroadcastAccum += Time.deltaTime;
         if (timerSyncBroadcastAccum >= 5.0f)
         {
@@ -303,7 +315,6 @@ public class GameManager : MonoBehaviourPunCallbacks
             photonView.RPC(nameof(RPC_SyncTimer), RpcTarget.Others, remainingTime, syncedRoundEndNetworkTime);
         }
 
-        // 180초 종료 시 방장 단독으로 최종 승패 정산 시작
         if (remainingTime <= 0f)
         {
             EndMatchByMasterClient("제한 시간 3분이 종료되었습니다!");
@@ -329,9 +340,6 @@ public class GameManager : MonoBehaviourPunCallbacks
     // 경기 시작 · 복귀 · 로비 퇴장 요청 (UI 버튼 및 방장 제어)
     // =========================================================================
 
-    /// <summary>
-    /// 현재 인원 조건으로 경기를 시작할 수 있는지 여부를 반환합니다.
-    /// </summary>
     public bool CanStartGame()
     {
         if (!PhotonNetwork.InRoom || !PhotonNetwork.IsMasterClient) return false;
@@ -341,9 +349,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return PhotonNetwork.CurrentRoom.PlayerCount >= requiredPlayers;
     }
 
-    /// <summary>
-    /// [방장 전용] 대기 광장에서 [게임 시작] 버튼을 눌렀을 때 경기를 시작합니다.
-    /// </summary>
     public void RequestStartGame()
     {
         if (!CanStartGame())
@@ -352,20 +357,14 @@ public class GameManager : MonoBehaviourPunCallbacks
             return;
         }
 
-        // 1. 방장 측 점수·강탈·큐브 보유 기록 초기화
         ResetAllPlayerStatsInternal();
 
-        // 2. Photon 공통 시계 기준으로 180초 뒤 종료 시각 계산 및 Room.CustomProperties 기록
         double endNetworkTime = PhotonNetwork.Time + roundDuration;
         UpdateRoomStateProperties(GameState.Playing, endNetworkTime);
 
-        // 3. 모든 참가자에게 경기 시작 + 암전 + 스폰 위치 재배치 RPC 브로드캐스트
         photonView.RPC(nameof(RPC_StartMatch), RpcTarget.All, roundDuration, endNetworkTime);
     }
 
-    /// <summary>
-    /// [방장 전용] 결과창(또는 경기 중)에서 모든 참가자를 밝은 대기 광장으로 복귀시킵니다.
-    /// </summary>
     public void RequestReturnToWaitingRoom()
     {
         if (!PhotonNetwork.InRoom || !PhotonNetwork.IsMasterClient) return;
@@ -375,9 +374,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         photonView.RPC(nameof(RPC_ReturnToWaitingRoom), RpcTarget.All);
     }
 
-    /// <summary>
-    /// [로컬 전용] 현재 방을 나가 로비 씬(01_LobbyScene)으로 돌아갑니다.
-    /// </summary>
     public void LeaveRoomToLobby()
     {
         if (PhotonNetwork.InRoom)
@@ -390,9 +386,6 @@ public class GameManager : MonoBehaviourPunCallbacks
     // 점수 · 강탈 횟수 · 큐브 보유 상태 갱신 (CubeManager / PortalZone 연동)
     // =========================================================================
 
-    /// <summary>
-    /// [MasterClient 전용] 중앙 포털 반납 완료 시 호출되어 점수를 올리고 5점 선승 여부를 즉시 판정합니다.
-    /// </summary>
     public void AddScoreByMasterClient(int actorNumber, int points = 1)
     {
         if (!PhotonNetwork.IsMasterClient || currentState != GameState.Playing)
@@ -404,10 +397,8 @@ public class GameManager : MonoBehaviourPunCallbacks
         scoreByActor[actorNumber] += points;
         cubeHolderActors.Remove(actorNumber);
 
-        // 변경된 점수와 강탈 횟수를 모든 클라이언트에 즉시 동기화
         BroadcastAllStatsFromMaster();
 
-        // 기획서 3.4: 5개 먼저 반납한 플레이어 즉시 우승
         if (scoreByActor[actorNumber] >= targetWinScore)
         {
             string winnerName = GetPlayerNickname(actorNumber);
@@ -415,9 +406,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         }
     }
 
-    /// <summary>
-    /// [MasterClient 전용] 대시 강탈 성공 시 호출되어 해당 플레이어의 강탈 횟수(+1)를 기록합니다.
-    /// </summary>
     public void AddStealCountByMasterClient(int actorNumber)
     {
         if (!PhotonNetwork.IsMasterClient || currentState != GameState.Playing)
@@ -430,9 +418,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         BroadcastAllStatsFromMaster();
     }
 
-    /// <summary>
-    /// 큐브 획득/드롭/반납 시 동점자 1순위 판정 및 스코어보드 아이콘 표시를 위해 보유 상태를 갱신합니다.
-    /// </summary>
     public void SetPlayerHoldingCube(int actorNumber, bool isHolding)
     {
         if (isHolding)
@@ -447,9 +432,6 @@ public class GameManager : MonoBehaviourPunCallbacks
     public int GetStealCount(int actorNumber) => stealsByActor.TryGetValue(actorNumber, out int val) ? val : 0;
     public bool IsPlayerHoldingCube(int actorNumber) => cubeHolderActors.Contains(actorNumber);
 
-    /// <summary>
-    /// 현재 접속 중인 참가자들의 정렬된 실시간 순위표를 생성해 반환합니다. (스코어보드·결과창 공용)
-    /// </summary>
     public List<PlayerMatchResult> BuildSortedStandings()
     {
         List<PlayerMatchResult> standings = new List<PlayerMatchResult>();
@@ -476,8 +458,7 @@ public class GameManager : MonoBehaviourPunCallbacks
             });
         }
 
-        // 기획서 3.4 승패 및 동점자 처리(Tie-Breaker) 정렬 규칙:
-        // 1순위: 반납 점수 높은 순 -> 2순위: 현재 큐브 보유자 -> 3순위: 대시 강탈 횟수 많은 순
+        // 1순위: 반납 점수 -> 2순위: 현재 큐브 보유자 -> 3순위: 대시 강탈 횟수
         standings.Sort((a, b) =>
         {
             int scoreCmp = b.Score.CompareTo(a.Score);
@@ -492,7 +473,6 @@ public class GameManager : MonoBehaviourPunCallbacks
             return a.ActorNumber.CompareTo(b.ActorNumber);
         });
 
-        // 공동 순위 및 공동 우승(Tie) 판정 부여
         for (int i = 0; i < standings.Count; i++)
         {
             if (i == 0)
@@ -520,9 +500,6 @@ public class GameManager : MonoBehaviourPunCallbacks
     // MasterClient 경기 종료 및 전체 RPC 브로드캐스트
     // =========================================================================
 
-    /// <summary>
-    /// [MasterClient 전용] 경기 종료 시 최종 점수를 직렬화해 모든 클라이언트에 결과 정산 RPC를 전송합니다.
-    /// </summary>
     private void EndMatchByMasterClient(string endReason)
     {
         if (!PhotonNetwork.IsMasterClient || currentState != GameState.Playing)
@@ -530,7 +507,6 @@ public class GameManager : MonoBehaviourPunCallbacks
 
         UpdateRoomStateProperties(GameState.Result, 0d);
 
-        // 모든 참가자가 완전히 동일한 수치로 결과창을 그리도록 최종 배열을 함께 전송
         BuildSerializedStatArrays(out int[] actors, out int[] scores, out int[] steals, out bool[] holdings);
         photonView.RPC(nameof(RPC_EndMatch), RpcTarget.All, endReason, actors, scores, steals, holdings);
     }
@@ -574,7 +550,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         syncedRoundEndNetworkTime = endNetworkTime;
         timerSyncBroadcastAccum = 0f;
 
-        // 로컬 아바타를 모서리 스폰 지점으로 재배치하고 큐브 상태 해제
         ResetLocalPlayerToSpawnPoint();
 
         ApplyLocalState(GameState.Playing, duration, true);
@@ -601,7 +576,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         ApplySerializedStats(actors, scores, steals, holdings);
         int newTotalScore = GetSumOfAllScores();
 
-        // 경기 중 누군가 포털에 큐브를 반납해 총점이 올랐다면 모든 참가자에게 득점 효과음 재생
         if (currentState == GameState.Playing && newTotalScore > prevTotalScore)
         {
             PlayMatchEventSfx(scoreDeliverSfxClip, GetOrCreateScoreDeliverSfx());
@@ -617,10 +591,7 @@ public class GameManager : MonoBehaviourPunCallbacks
         syncedRoundEndNetworkTime = 0d;
         resultCountdownTimer = resultReturnCountdown;
 
-        // 최종 순위표 산출
         lastMatchResults = BuildSortedStandings();
-
-        // 결과창 표시 중 플레이어 이동 잠금
         SetLocalPlayerGameplayLock(true);
 
         ApplyLocalState(GameState.Result, remainingTime, true);
@@ -642,7 +613,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         syncedRoundEndNetworkTime = 0d;
         resultCountdownTimer = 0f;
 
-        // 대기 광장 복귀 시 이동 잠금 해제 및 스폰 포인트 정돈
         SetLocalPlayerGameplayLock(false);
         ResetLocalPlayerToSpawnPoint();
 
@@ -663,7 +633,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         EnsureAllCurrentPlayersRegistered();
         OnScoresUpdated?.Invoke();
 
-        // 방장이 새 참가자에게 현재 점수판 정보를 즉시 동기화
         if (PhotonNetwork.IsMasterClient)
         {
             BroadcastAllStatsFromMaster();
@@ -680,12 +649,67 @@ public class GameManager : MonoBehaviourPunCallbacks
     }
 
     // =========================================================================
-    // 상태별 BGM 크로스페이드 및 경기 이벤트 효과음 시스템
+    // 완전 암전 조명 제어 (Directional + Ambient + Reflection + Camera 배경)
     // =========================================================================
 
     /// <summary>
-    /// 2채널 BGM 크로스페이드 소스와 1채널 이벤트 SFX 소스를 런타임에 자동 구성합니다.
+    /// 기획서 3.2 구현 핵심:
+    /// Playing 상태 진입 시 직사광(Directional), 환경광(Ambient Light), Skybox 반사광(Reflection),
+    /// 카메라 배경을 모두 Black(0)으로 차단해 오직 음파(EchoWave)의 빛만 지형을 노출하도록 제어합니다.
     /// </summary>
+    private void ApplyEnvironmentLighting(GameState state)
+    {
+        RenderSettings.ambientMode = AmbientMode.Flat;
+        RenderSettings.fog = false;
+
+        Camera mainCam = Camera.main;
+        if (mainCam != null)
+        {
+            mainCam.clearFlags = CameraClearFlags.SolidColor;
+        }
+
+        switch (state)
+        {
+            case GameState.WaitingRoom:
+                if (mainDirectionalLight != null)
+                {
+                    mainDirectionalLight.enabled = true;
+                    mainDirectionalLight.intensity = waitingLightIntensity;
+                }
+                RenderSettings.ambientLight = waitingAmbientColor;
+                RenderSettings.reflectionIntensity = 0.85f;
+                if (mainCam != null) mainCam.backgroundColor = waitingCameraBackground;
+                break;
+
+            case GameState.Playing:
+                // 본 경기 완전 암전: 직사광·환경광·반사광·하늘 배경을 모두 0(Black)으로 차단
+                if (mainDirectionalLight != null)
+                {
+                    mainDirectionalLight.intensity = playingLightIntensity;
+                    mainDirectionalLight.enabled = (playingLightIntensity > 0.001f);
+                }
+                RenderSettings.ambientLight = playingAmbientColor; // Color.black
+                RenderSettings.reflectionIntensity = 0.0f;         // Skybox 바닥 반사 완전 차단
+                if (mainCam != null) mainCam.backgroundColor = Color.black;
+                break;
+
+            case GameState.Result:
+                if (mainDirectionalLight != null)
+                {
+                    mainDirectionalLight.enabled = true;
+                    mainDirectionalLight.intensity = resultLightIntensity;
+                }
+                RenderSettings.ambientLight = resultAmbientColor;
+                RenderSettings.reflectionIntensity = 0.45f;
+                if (mainCam != null) mainCam.backgroundColor = waitingCameraBackground;
+                break;
+        }
+    }
+
+    // =========================================================================
+    // 상태별 BGM 크로스페이드 및 경기 이벤트 효과음 시스템
+    // =========================================================================
+
     private void InitializeRuntimeAudioSources()
     {
         bgmSourceA = CreateConfigured2DAudioSource(true);
@@ -701,14 +725,11 @@ public class GameManager : MonoBehaviourPunCallbacks
         AudioSource src = gameObject.AddComponent<AudioSource>();
         src.playOnAwake = false;
         src.loop = loop;
-        src.spatialBlend = 0f; // 2D 스테레오 출력
+        src.spatialBlend = 0f;
         src.volume = 0f;
         return src;
     }
 
-    /// <summary>
-    /// 현재 경기 상태(WaitingRoom / Playing / Result)에 맞는 BGM으로 부드럽게 교차 전환(Crossfade)합니다.
-    /// </summary>
     private void CrossfadeBgmForState(GameState state)
     {
         if (!enableGameBgm || activeBgmSource == null || fadingOutBgmSource == null)
@@ -717,11 +738,9 @@ public class GameManager : MonoBehaviourPunCallbacks
         AudioClip targetClip = GetBgmClipForState(state);
         if (targetClip == null) return;
 
-        // 이미 같은 트랙이 재생 중이라면 처음부터 다시 틀지 않고 그대로 유지
         if (activeBgmSource.isPlaying && activeBgmSource.clip == targetClip)
             return;
 
-        // 기존 활성 채널을 페이드아웃 채널로 넘기고, 새 채널에서 다음 BGM 시작
         AudioSource prevActive = activeBgmSource;
         activeBgmSource = fadingOutBgmSource;
         fadingOutBgmSource = prevActive;
@@ -737,9 +756,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         isCrossfadingBgm = true;
     }
 
-    /// <summary>
-    /// 매 프레임 BGM 크로스페이드 볼륨 보간을 처리합니다.
-    /// </summary>
     private void UpdateBgmCrossfade()
     {
         if (!isCrossfadingBgm) return;
@@ -803,13 +819,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         }
     }
 
-    // =========================================================================
-    // 내장 절차적 BGM(무이음매 8초 루프) 및 이벤트 효과음 합성기
-    // =========================================================================
-
-    /// <summary>
-    /// [대기 광장 기본 BGM] 밝은 3D 네온 광장 분위기의 안정적인 Dm9 앰비언트 패드 (8초 무이음매 루프)
-    /// </summary>
     private static AudioClip CreateSeamlessWaitingBgm()
     {
         const float loopLen = 8.0f;
@@ -822,14 +831,12 @@ public class GameManager : MonoBehaviourPunCallbacks
             float lfo1 = 0.55f + 0.45f * Mathf.Sin(2f * Mathf.PI * 0.125f * t - Mathf.PI * 0.5f);
             float lfo2 = 0.60f + 0.40f * Mathf.Sin(2f * Mathf.PI * 0.25f * t);
 
-            // Dm9 기반 (D2 73.5Hz, A2 110Hz, F3 174.625Hz, C4 261.625Hz, E4 329.625Hz)
             float bass = Mathf.Sin(2f * Mathf.PI * 73.5f * t) * 0.30f + Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.15f;
             float pad =
                 Mathf.Sin(2f * Mathf.PI * 174.625f * t) * 0.14f * lfo1 +
                 Mathf.Sin(2f * Mathf.PI * 261.625f * t) * 0.10f * lfo2 +
                 Mathf.Sin(2f * Mathf.PI * 329.625f * t) * 0.06f * (1f - lfo1 * 0.4f);
 
-            // 2초마다 부드럽게 반짝이는 네온 신스 플럭
             float beatT = t % 2.0f;
             float arpFreq = ((int)(t / 2.0f) % 2 == 0) ? 293.625f : 329.625f;
             float pluckEnv = Mathf.Clamp01(beatT / 0.03f) * Mathf.Exp(-beatT * 3.8f);
@@ -841,9 +848,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return BuildAudioClip("Synth_WaitingRoomBGM", data);
     }
 
-    /// <summary>
-    /// [본 경기 암전 기본 BGM] 음파 소리를 방해하지 않으면서 어둠 속 긴장감을 주는 저음 심박 드론 (8초 무이음매 루프)
-    /// </summary>
     private static AudioClip CreateSeamlessPlayingBgm()
     {
         const float loopLen = 8.0f;
@@ -855,20 +859,17 @@ public class GameManager : MonoBehaviourPunCallbacks
             float t = i / (float)AUDIO_SAMPLE_RATE;
             float tensionLfo = 0.50f + 0.50f * Mathf.Sin(2f * Mathf.PI * 0.25f * t);
 
-            // 1. 어두운 도시 정전 저음 드론 (D1 36.75Hz + D2 73.5Hz + A2 110Hz)
             float subDrone =
                 Mathf.Sin(2f * Mathf.PI * 36.75f * t) * 0.28f +
                 Mathf.Sin(2f * Mathf.PI * 73.5f * t) * 0.22f +
                 Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.08f * tensionLfo;
 
-            // 2. 1초 간격의 은밀한 심박 펄스 (60 BPM 더블 비트 느낌)
             float secT = t % 1.0f;
             float beat1 = Mathf.Clamp01(secT / 0.015f) * Mathf.Exp(-secT * 10.5f);
             float secT2 = Mathf.Max(0f, secT - 0.25f);
             float beat2 = (secT >= 0.25f) ? Mathf.Clamp01(secT2 / 0.015f) * Mathf.Exp(-secT2 * 14f) * 0.55f : 0f;
             float heartbeat = Mathf.Sin(2f * Mathf.PI * 55.0f * t) * (beat1 + beat2) * 0.28f;
 
-            // 3. 단2도/완전5도 긴장감 텍스처 (Eb3 155.5Hz 극저음량)
             float eerie = Mathf.Sin(2f * Mathf.PI * 155.5f * t) * 0.035f * (1f - tensionLfo);
 
             data[i] = (float)Math.Tanh((subDrone + heartbeat + eerie) * 0.78f);
@@ -877,9 +878,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return BuildAudioClip("Synth_PlayingTensionBGM", data);
     }
 
-    /// <summary>
-    /// [결과 정산 기본 BGM] 경기 종료 후 긴장이 풀리는 웅장한 Dmaj9 패드 (8초 무이음매 루프)
-    /// </summary>
     private static AudioClip CreateSeamlessResultBgm()
     {
         const float loopLen = 8.0f;
@@ -891,7 +889,6 @@ public class GameManager : MonoBehaviourPunCallbacks
             float t = i / (float)AUDIO_SAMPLE_RATE;
             float swell = 0.65f + 0.35f * Mathf.Sin(2f * Mathf.PI * 0.125f * t);
 
-            // D2(73.5), A2(110), F#3(185), A3(220), C#4(277.25) 밝고 차분한 해결 화음
             float chord =
                 Mathf.Sin(2f * Mathf.PI * 73.5f * t) * 0.26f +
                 Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.16f +
@@ -905,9 +902,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return BuildAudioClip("Synth_ResultBGM", data);
     }
 
-    /// <summary>
-    /// [경기 시작 암전 효과음] 도시 전력이 꺼지며 아레나가 암전되는 저음 파워다운 드롭
-    /// </summary>
     private static AudioClip GetOrCreateMatchStartSfx()
     {
         if (synthMatchStartSfx != null) return synthMatchStartSfx;
@@ -933,9 +927,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return synthMatchStartSfx;
     }
 
-    /// <summary>
-    /// [큐브 반납 득점 효과음] 중앙 포털 전송 성공을 알리는 깔끔한 3음 상승 신스
-    /// </summary>
     private static AudioClip GetOrCreateScoreDeliverSfx()
     {
         if (synthScoreDeliverSfx != null) return synthScoreDeliverSfx;
@@ -961,9 +952,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return synthScoreDeliverSfx;
     }
 
-    /// <summary>
-    /// [경기 종료 효과음] 승패가 확정되었음을 알리는 묵직한 신스 마무리 화음
-    /// </summary>
     private static AudioClip GetOrCreateMatchEndSfx()
     {
         if (synthMatchEndSfx != null) return synthMatchEndSfx;
@@ -997,33 +985,16 @@ public class GameManager : MonoBehaviourPunCallbacks
     }
 
     // =========================================================================
-    // 내부 유틸리티 (조명 전환, 스폰 초기화, 프로퍼티 갱신)
+    // 내부 유틸리티 (상태 적용, 스폰 초기화, 프로퍼티 갱신)
     // =========================================================================
 
-    /// <summary>
-    /// 상태 변경 시 Directional Light 밝기와 상태별 BGM을 즉시 전환하고 구독 중인 모든 매니저에 알림을 보냅니다.
-    /// </summary>
     private void ApplyLocalState(GameState newState, float newRemainingTime, bool notifyEvents)
     {
         currentState = newState;
         remainingTime = Mathf.Max(0f, newRemainingTime);
 
-        // 기획서 5.1: WaitingRoom(밝음 1.0) <-> Playing(암전 0.05) <-> Result(0.55)
-        if (mainDirectionalLight != null)
-        {
-            switch (currentState)
-            {
-                case GameState.WaitingRoom:
-                    mainDirectionalLight.intensity = waitingLightIntensity;
-                    break;
-                case GameState.Playing:
-                    mainDirectionalLight.intensity = playingLightIntensity;
-                    break;
-                case GameState.Result:
-                    mainDirectionalLight.intensity = resultLightIntensity;
-                    break;
-            }
-        }
+        // 직사광·환경광(Ambient)·반사광(Reflection)·카메라 배경 일괄 전환
+        ApplyEnvironmentLighting(currentState);
 
         // 상태에 맞춰 대기 광장 / 본 경기 암전 / 결과 정산 BGM 자동 크로스페이드
         CrossfadeBgmForState(currentState);
@@ -1101,9 +1072,6 @@ public class GameManager : MonoBehaviourPunCallbacks
         return sum;
     }
 
-    /// <summary>
-    /// 로컬 플레이어 아바타를 지정 모서리 스폰 지점으로 되돌리고 큐브 보유 상태를 초기화합니다.
-    /// </summary>
     private void ResetLocalPlayerToSpawnPoint()
     {
         GameObject localObj = RoomPlayerSpawner.LocalPlayerObject;

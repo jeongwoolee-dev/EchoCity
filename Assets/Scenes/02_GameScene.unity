@@ -2555,8 +2555,12 @@ MonoBehaviour:
   resultReturnCountdown: 5
   mainDirectionalLight: {fileID: 684859889}
   waitingLightIntensity: 1
-  playingLightIntensity: 0.05
+  playingLightIntensity: 0
   resultLightIntensity: 0.55
+  waitingAmbientColor: {r: 0.28, g: 0.33, b: 0.45, a: 1}
+  playingAmbientColor: {r: 0, g: 0, b: 0, a: 1}
+  resultAmbientColor: {r: 0.16, g: 0.2, b: 0.28, a: 1}
+  waitingCameraBackground: {r: 0.05, g: 0.07, b: 0.13, a: 1}
   enableDebugHotkeys: 0
   enableGameBgm: 1
   waitingRoomBgmClip: {fileID: 8300000, guid: 1d96acd31bee4cd46ae274cf8558ed00, type: 3}
