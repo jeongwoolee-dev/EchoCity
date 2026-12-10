@@ -11,7 +11,7 @@ using Photon.Realtime;
 /// 1) 상단 중앙: 게임 상태 배너, 180초(03:00) 타이머, 목표 큐브 안내
 /// 2) 좌상단: 참가자별 네온 컬러 점 · 닉네임 · 반납 점수(N/5) · 큐브 보유 표시 스코어보드
 /// 3) 우하단: [Space] 펄스, [Shift] 대시, [E] 보유 아이템 슬롯 및 원형 쿨타임(Radial Fill) 오버레이
-/// 4) 대기실 오버레이: 방 이름·접속 인원 표시 및 방장(MasterClient) 전용 [게임 시작] 버튼
+/// 4) 대기실 오버레이: 방 이름·접속 인원, 방장 전용 [게임 시작] 버튼, 공용 [로비로 나가기] 버튼
 /// 5) 결과창(ResultPanel): 우승자 강조, 최종 순위표(반납·강탈), 5초 카운트다운, 복귀/로비 버튼
 /// </summary>
 public class HUDManager : MonoBehaviourPunCallbacks
@@ -45,6 +45,8 @@ public class HUDManager : MonoBehaviourPunCallbacks
     [SerializeField] private TMP_Text waitingRoomInfoText;
     [SerializeField] private TMP_Text waitingGuideText;
     [SerializeField] private Button startGameButton;
+    [Tooltip("대기 광장에서 방장·비방장 모두 01_LobbyScene으로 복귀할 수 있는 버튼")]
+    [SerializeField] private Button waitingLeaveButton;
 
     [Header("5. 결과창 패널")]
     [SerializeField] private GameObject resultPanelRoot;
@@ -137,7 +139,7 @@ public class HUDManager : MonoBehaviourPunCallbacks
     }
 
     /// <summary>
-    /// 대기실 및 결과창 버튼 클릭 이벤트를 코드에서 자동 연결합니다.
+    /// 대기실 및 결과창의 모든 버튼 클릭 이벤트를 코드에서 자동 연결합니다.
     /// </summary>
     private void BindButtons()
     {
@@ -148,6 +150,20 @@ public class HUDManager : MonoBehaviourPunCallbacks
             {
                 if (GameManager.Instance != null)
                     GameManager.Instance.RequestStartGame();
+            });
+        }
+
+        // 대기 광장 [로비로 나가기] 버튼 클릭 시 방을 나가고 01_LobbyScene으로 복귀
+        if (waitingLeaveButton != null)
+        {
+            waitingLeaveButton.onClick.RemoveAllListeners();
+            waitingLeaveButton.onClick.AddListener(() =>
+            {
+                if (GameManager.Instance != null)
+                {
+                    waitingLeaveButton.interactable = false; // 중복 클릭 방지
+                    GameManager.Instance.LeaveRoomToLobby();
+                }
             });
         }
 
@@ -167,7 +183,10 @@ public class HUDManager : MonoBehaviourPunCallbacks
             leaveToLobbyButton.onClick.AddListener(() =>
             {
                 if (GameManager.Instance != null)
+                {
+                    leaveToLobbyButton.interactable = false; // 중복 클릭 방지
                     GameManager.Instance.LeaveRoomToLobby();
+                }
             });
         }
     }
@@ -405,7 +424,7 @@ public class HUDManager : MonoBehaviourPunCallbacks
     }
 
     // =========================================================================
-    // 4. 대기실 오버레이 (방장 전용 [게임 시작] 버튼 · 현재 인원)
+    // 4. 대기실 오버레이 (방장 전용 [게임 시작] · 공용 [로비로 나가기] · 현재 인원)
     // =========================================================================
 
     private void RefreshWaitingRoomOverlay()
@@ -415,6 +434,9 @@ public class HUDManager : MonoBehaviourPunCallbacks
             // 아직 방 정보 동기화 중이면 버튼을 숨기고 대기 문구를 표시
             if (startGameButton != null)
                 startGameButton.gameObject.SetActive(false);
+
+            if (waitingLeaveButton != null)
+                waitingLeaveButton.interactable = false;
 
             if (waitingRoomInfoText != null)
                 waitingRoomInfoText.text = "방 정보 동기화 중...";
@@ -439,6 +461,22 @@ public class HUDManager : MonoBehaviourPunCallbacks
             // 기획서 7.2: 방장(MasterClient)에게만 [게임 시작] 버튼 표시
             startGameButton.gameObject.SetActive(isMaster);
             startGameButton.interactable = canStart;
+        }
+
+        // 대기 광장 [로비로 나가기] 버튼은 방장·비방장 모두 항시 사용 가능
+        if (waitingLeaveButton != null)
+        {
+            waitingLeaveButton.gameObject.SetActive(true);
+            waitingLeaveButton.interactable = true;
+
+            // 비방장 화면에서는 [게임 시작] 버튼이 숨겨지므로 [로비로 나가기]를 중앙(X=0)에 정렬
+            RectTransform leaveRect = waitingLeaveButton.GetComponent<RectTransform>();
+            if (leaveRect != null)
+            {
+                Vector2 pos = leaveRect.anchoredPosition;
+                pos.x = isMaster ? 145f : 0f;
+                leaveRect.anchoredPosition = pos;
+            }
         }
 
         if (waitingGuideText != null)
@@ -506,10 +544,15 @@ public class HUDManager : MonoBehaviourPunCallbacks
             resultStandingsText.text = sb.ToString().TrimEnd();
         }
 
-        // 3. [대기 광장으로 복귀] 버튼은 방장에게만 활성화
+        // 3. [대기 광장으로 복귀] 버튼은 방장에게만 활성화, [로비로 나가기] 버튼 활성화 보장
         if (returnToWaitingButton != null)
         {
             returnToWaitingButton.gameObject.SetActive(PhotonNetwork.IsMasterClient);
+        }
+
+        if (leaveToLobbyButton != null)
+        {
+            leaveToLobbyButton.interactable = true;
         }
 
         UpdateResultCountdownText();
