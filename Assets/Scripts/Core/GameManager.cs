@@ -34,6 +34,7 @@ public class PlayerMatchResult
 /// [역할] 방장(MasterClient) 단일 권한으로 경기 상태, 180초 타이머, 참가자별 점수·강탈 수,
 /// 5점 선승 및 동점자(큐브 보유 → 강탈 수 → 공동 우승) 판정을 계산하고,
 /// Room.CustomProperties와 PhotonView.RPC를 통해 모든 클라이언트와 동기화하는 핵심 매니저입니다.
+/// 또한 상태별 BGM 크로스페이드(대기 광장 / 본 경기 암전 / 결과 정산)와 경기 이벤트 효과음을 함께 제어합니다.
 /// </summary>
 [RequireComponent(typeof(PhotonView))]
 public class GameManager : MonoBehaviourPunCallbacks
@@ -41,6 +42,15 @@ public class GameManager : MonoBehaviourPunCallbacks
     // === Room.CustomProperties 동기화용 키 상수 ===
     private const string ROOM_PROP_STATE = "EchoGameState";
     private const string ROOM_PROP_END_TIME = "EchoRoundEndTime";
+
+    // === 절차적 BGM / 이벤트 효과음 캐시 (최초 1회만 생성) ===
+    private const int AUDIO_SAMPLE_RATE = 44100;
+    private static AudioClip synthWaitingBgm;
+    private static AudioClip synthPlayingBgm;
+    private static AudioClip synthResultBgm;
+    private static AudioClip synthMatchStartSfx;
+    private static AudioClip synthScoreDeliverSfx;
+    private static AudioClip synthMatchEndSfx;
 
     /// <summary>
     /// 씬 내 타 스크립트(CubeManager, PortalZone, HUDManager, GuardDroneAI)에서 빠르게 접근하기 위한 싱글톤 참조
@@ -58,7 +68,7 @@ public class GameManager : MonoBehaviourPunCallbacks
     [SerializeField] private int minPlayersToStart = 2;
 
     [Tooltip("1인 단독 개발/디버깅 시 혼자서도 경기를 시작할 수 있도록 허용")]
-    [SerializeField] private bool allowSoloDebugStart = true;
+    [SerializeField] private bool allowSoloDebugStart = false;
 
     [Tooltip("결과창에서 자동으로 대기 광장으로 복귀할지 여부 및 카운트다운 시간(초)")]
     [SerializeField] private bool autoReturnToWaitingRoom = true;
@@ -78,8 +88,43 @@ public class GameManager : MonoBehaviourPunCallbacks
     [SerializeField] private float resultLightIntensity = 0.55f;
 
     [Header("개발 단계 테스트 단축키 (방장 전용)")]
-    [Tooltip("체크 시 방장이 F9(경기 시작), F10(대기 광장 복귀) 키로 HUD 완성 전에도 상태 전환 테스트 가능")]
-    [SerializeField] private bool enableDebugHotkeys = true;
+    [Tooltip("체크 시 방장이 F9(경기 시작), F10(대기 광장 복귀) 키로 상태 전환 테스트 가능")]
+    [SerializeField] private bool enableDebugHotkeys = false;
+
+    [Header("배경음(BGM) 설정 (커스텀 mp3/wav 연결 시 우선 재생, 비우면 내장 신스 재생)")]
+    [Tooltip("대기 광장·본 경기·결과창 배경음 재생 여부")]
+    [SerializeField] private bool enableGameBgm = true;
+
+    [Tooltip("대기 광장(WaitingRoom) 배경음")]
+    [SerializeField] private AudioClip waitingRoomBgmClip;
+
+    [Tooltip("본 경기 암전(Playing) 배경음 — 음파 소리를 가리지 않도록 잔잔한 긴장감 곡 권장")]
+    [SerializeField] private AudioClip playingBgmClip;
+
+    [Tooltip("결과 정산(Result) 배경음")]
+    [SerializeField] private AudioClip resultBgmClip;
+
+    [Tooltip("인게임 배경음 목표 볼륨 (음파 효과음이 잘 들리도록 0.25 ~ 0.40 권장)")]
+    [Range(0f, 1f)]
+    [SerializeField] private float bgmVolume = 0.34f;
+
+    [Tooltip("상태 전환 시 이전 BGM과 새 BGM이 자연스럽게 겹쳐 바뀌는 크로스페이드 시간 (초)")]
+    [SerializeField] private float bgmCrossfadeDuration = 1.4f;
+
+    [Header("경기 이벤트 효과음 설정 (선택: 비우면 내장 신스 재생)")]
+    [SerializeField] private bool enableEventSfx = true;
+
+    [Tooltip("경기 시작(암전 전환) 효과음")]
+    [SerializeField] private AudioClip matchStartSfxClip;
+
+    [Tooltip("중앙 포털 큐브 반납(+1점) 효과음")]
+    [SerializeField] private AudioClip scoreDeliverSfxClip;
+
+    [Tooltip("경기 종료·우승 정산 효과음")]
+    [SerializeField] private AudioClip matchEndSfxClip;
+
+    [Range(0f, 1f)]
+    [SerializeField] private float eventSfxVolume = 0.68f;
 
     // === 외부 시스템(HUDManager, CubeManager, GuardDroneAI, RankStorage) 구독용 이벤트 ===
     public event Action<GameState> OnGameStateChanged;
@@ -104,6 +149,16 @@ public class GameManager : MonoBehaviourPunCallbacks
     private RoomPlayerSpawner playerSpawner;
     private float timerSyncBroadcastAccum = 0f;
 
+    // === 내부 2채널 크로스페이드 BGM 및 이벤트 SFX 오디오 소스 ===
+    private AudioSource bgmSourceA;
+    private AudioSource bgmSourceB;
+    private AudioSource activeBgmSource;
+    private AudioSource fadingOutBgmSource;
+    private AudioSource sfxAudioSource;
+    private float crossfadeElapsed = 0f;
+    private float fadeOutStartVolume = 0f;
+    private bool isCrossfadingBgm = false;
+
     // === 공개 읽기 전용 프로퍼티 ===
     public GameState CurrentState => currentState;
     public float RemainingTime => Mathf.Max(0f, remainingTime);
@@ -114,12 +169,18 @@ public class GameManager : MonoBehaviourPunCallbacks
     public IReadOnlyList<PlayerMatchResult> LastMatchResults => lastMatchResults;
 
     /// <summary>
-    /// 에디터 Play 재시작 시 이전 정적 참조가 남지 않도록 초기화합니다.
+    /// 에디터 Play 재시작 시 이전 정적 참조와 합성 클립 캐시가 남지 않도록 초기화합니다.
     /// </summary>
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-    private static void ResetStaticInstance()
+    private static void ResetStaticState()
     {
         Instance = null;
+        synthWaitingBgm = null;
+        synthPlayingBgm = null;
+        synthResultBgm = null;
+        synthMatchStartSfx = null;
+        synthScoreDeliverSfx = null;
+        synthMatchEndSfx = null;
     }
 
     private void Awake()
@@ -147,6 +208,9 @@ public class GameManager : MonoBehaviourPunCallbacks
                 }
             }
         }
+
+        // BGM 크로스페이드용 2채널 + 이벤트 효과음 1채널을 코드로 자동 생성 (에디터 수동 연결 불필요)
+        InitializeRuntimeAudioSources();
     }
 
     private void Start()
@@ -183,6 +247,9 @@ public class GameManager : MonoBehaviourPunCallbacks
 
     private void Update()
     {
+        // 상태 전환 시 BGM 볼륨 크로스페이드는 씬 실행 중 항상 부드럽게 갱신
+        UpdateBgmCrossfade();
+
         if (!PhotonNetwork.InRoom) return;
 
         // 개발 중 편의용 방장 테스트 단축키 (F9: 경기 시작 / F10: 대기 광장 복귀)
@@ -320,7 +387,7 @@ public class GameManager : MonoBehaviourPunCallbacks
     }
 
     // =========================================================================
-    // 점수 · 강탈 횟수 · 큐브 보유 상태 갱신 (M5-2 CubeManager / M5-3 PortalZone 연동)
+    // 점수 · 강탈 횟수 · 큐브 보유 상태 갱신 (CubeManager / PortalZone 연동)
     // =========================================================================
 
     /// <summary>
@@ -511,6 +578,7 @@ public class GameManager : MonoBehaviourPunCallbacks
         ResetLocalPlayerToSpawnPoint();
 
         ApplyLocalState(GameState.Playing, duration, true);
+        PlayMatchEventSfx(matchStartSfxClip, GetOrCreateMatchStartSfx());
 
         if (chatManager != null)
         {
@@ -529,7 +597,16 @@ public class GameManager : MonoBehaviourPunCallbacks
     [PunRPC]
     private void RPC_SyncAllStats(int[] actors, int[] scores, int[] steals, bool[] holdings)
     {
+        int prevTotalScore = GetSumOfAllScores();
         ApplySerializedStats(actors, scores, steals, holdings);
+        int newTotalScore = GetSumOfAllScores();
+
+        // 경기 중 누군가 포털에 큐브를 반납해 총점이 올랐다면 모든 참가자에게 득점 효과음 재생
+        if (currentState == GameState.Playing && newTotalScore > prevTotalScore)
+        {
+            PlayMatchEventSfx(scoreDeliverSfxClip, GetOrCreateScoreDeliverSfx());
+        }
+
         OnScoresUpdated?.Invoke();
     }
 
@@ -547,6 +624,7 @@ public class GameManager : MonoBehaviourPunCallbacks
         SetLocalPlayerGameplayLock(true);
 
         ApplyLocalState(GameState.Result, remainingTime, true);
+        PlayMatchEventSfx(matchEndSfxClip, GetOrCreateMatchEndSfx());
 
         if (chatManager != null)
         {
@@ -602,11 +680,328 @@ public class GameManager : MonoBehaviourPunCallbacks
     }
 
     // =========================================================================
+    // 상태별 BGM 크로스페이드 및 경기 이벤트 효과음 시스템
+    // =========================================================================
+
+    /// <summary>
+    /// 2채널 BGM 크로스페이드 소스와 1채널 이벤트 SFX 소스를 런타임에 자동 구성합니다.
+    /// </summary>
+    private void InitializeRuntimeAudioSources()
+    {
+        bgmSourceA = CreateConfigured2DAudioSource(true);
+        bgmSourceB = CreateConfigured2DAudioSource(true);
+        sfxAudioSource = CreateConfigured2DAudioSource(false);
+
+        activeBgmSource = bgmSourceA;
+        fadingOutBgmSource = bgmSourceB;
+    }
+
+    private AudioSource CreateConfigured2DAudioSource(bool loop)
+    {
+        AudioSource src = gameObject.AddComponent<AudioSource>();
+        src.playOnAwake = false;
+        src.loop = loop;
+        src.spatialBlend = 0f; // 2D 스테레오 출력
+        src.volume = 0f;
+        return src;
+    }
+
+    /// <summary>
+    /// 현재 경기 상태(WaitingRoom / Playing / Result)에 맞는 BGM으로 부드럽게 교차 전환(Crossfade)합니다.
+    /// </summary>
+    private void CrossfadeBgmForState(GameState state)
+    {
+        if (!enableGameBgm || activeBgmSource == null || fadingOutBgmSource == null)
+            return;
+
+        AudioClip targetClip = GetBgmClipForState(state);
+        if (targetClip == null) return;
+
+        // 이미 같은 트랙이 재생 중이라면 처음부터 다시 틀지 않고 그대로 유지
+        if (activeBgmSource.isPlaying && activeBgmSource.clip == targetClip)
+            return;
+
+        // 기존 활성 채널을 페이드아웃 채널로 넘기고, 새 채널에서 다음 BGM 시작
+        AudioSource prevActive = activeBgmSource;
+        activeBgmSource = fadingOutBgmSource;
+        fadingOutBgmSource = prevActive;
+
+        fadeOutStartVolume = fadingOutBgmSource.isPlaying ? fadingOutBgmSource.volume : 0f;
+
+        activeBgmSource.clip = targetClip;
+        activeBgmSource.volume = 0f;
+        activeBgmSource.loop = true;
+        activeBgmSource.Play();
+
+        crossfadeElapsed = 0f;
+        isCrossfadingBgm = true;
+    }
+
+    /// <summary>
+    /// 매 프레임 BGM 크로스페이드 볼륨 보간을 처리합니다.
+    /// </summary>
+    private void UpdateBgmCrossfade()
+    {
+        if (!isCrossfadingBgm) return;
+
+        crossfadeElapsed += Time.unscaledDeltaTime;
+        float t = (bgmCrossfadeDuration > 0.05f) ? Mathf.Clamp01(crossfadeElapsed / bgmCrossfadeDuration) : 1f;
+
+        if (activeBgmSource != null)
+        {
+            activeBgmSource.volume = Mathf.Lerp(0f, bgmVolume, t);
+        }
+
+        if (fadingOutBgmSource != null && fadingOutBgmSource.isPlaying)
+        {
+            fadingOutBgmSource.volume = Mathf.Lerp(fadeOutStartVolume, 0f, t);
+            if (t >= 1f)
+            {
+                fadingOutBgmSource.Stop();
+            }
+        }
+
+        if (t >= 1f)
+        {
+            isCrossfadingBgm = false;
+        }
+    }
+
+    private AudioClip GetBgmClipForState(GameState state)
+    {
+        switch (state)
+        {
+            case GameState.WaitingRoom:
+                if (waitingRoomBgmClip != null) return waitingRoomBgmClip;
+                if (synthWaitingBgm == null) synthWaitingBgm = CreateSeamlessWaitingBgm();
+                return synthWaitingBgm;
+
+            case GameState.Playing:
+                if (playingBgmClip != null) return playingBgmClip;
+                if (synthPlayingBgm == null) synthPlayingBgm = CreateSeamlessPlayingBgm();
+                return synthPlayingBgm;
+
+            case GameState.Result:
+                if (resultBgmClip != null) return resultBgmClip;
+                if (synthResultBgm == null) synthResultBgm = CreateSeamlessResultBgm();
+                return synthResultBgm;
+
+            default:
+                return null;
+        }
+    }
+
+    private void PlayMatchEventSfx(AudioClip customClip, AudioClip fallbackClip)
+    {
+        if (!enableEventSfx || sfxAudioSource == null || eventSfxVolume <= 0.001f)
+            return;
+
+        AudioClip clip = (customClip != null) ? customClip : fallbackClip;
+        if (clip != null)
+        {
+            sfxAudioSource.PlayOneShot(clip, eventSfxVolume);
+        }
+    }
+
+    // =========================================================================
+    // 내장 절차적 BGM(무이음매 8초 루프) 및 이벤트 효과음 합성기
+    // =========================================================================
+
+    /// <summary>
+    /// [대기 광장 기본 BGM] 밝은 3D 네온 광장 분위기의 안정적인 Dm9 앰비언트 패드 (8초 무이음매 루프)
+    /// </summary>
+    private static AudioClip CreateSeamlessWaitingBgm()
+    {
+        const float loopLen = 8.0f;
+        int samples = Mathf.RoundToInt(AUDIO_SAMPLE_RATE * loopLen);
+        float[] data = new float[samples];
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)AUDIO_SAMPLE_RATE;
+            float lfo1 = 0.55f + 0.45f * Mathf.Sin(2f * Mathf.PI * 0.125f * t - Mathf.PI * 0.5f);
+            float lfo2 = 0.60f + 0.40f * Mathf.Sin(2f * Mathf.PI * 0.25f * t);
+
+            // Dm9 기반 (D2 73.5Hz, A2 110Hz, F3 174.625Hz, C4 261.625Hz, E4 329.625Hz)
+            float bass = Mathf.Sin(2f * Mathf.PI * 73.5f * t) * 0.30f + Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.15f;
+            float pad =
+                Mathf.Sin(2f * Mathf.PI * 174.625f * t) * 0.14f * lfo1 +
+                Mathf.Sin(2f * Mathf.PI * 261.625f * t) * 0.10f * lfo2 +
+                Mathf.Sin(2f * Mathf.PI * 329.625f * t) * 0.06f * (1f - lfo1 * 0.4f);
+
+            // 2초마다 부드럽게 반짝이는 네온 신스 플럭
+            float beatT = t % 2.0f;
+            float arpFreq = ((int)(t / 2.0f) % 2 == 0) ? 293.625f : 329.625f;
+            float pluckEnv = Mathf.Clamp01(beatT / 0.03f) * Mathf.Exp(-beatT * 3.8f);
+            float pluck = Mathf.Sin(2f * Mathf.PI * arpFreq * t) * pluckEnv * 0.10f;
+
+            data[i] = (float)Math.Tanh((bass + pad + pluck) * 0.72f);
+        }
+
+        return BuildAudioClip("Synth_WaitingRoomBGM", data);
+    }
+
+    /// <summary>
+    /// [본 경기 암전 기본 BGM] 음파 소리를 방해하지 않으면서 어둠 속 긴장감을 주는 저음 심박 드론 (8초 무이음매 루프)
+    /// </summary>
+    private static AudioClip CreateSeamlessPlayingBgm()
+    {
+        const float loopLen = 8.0f;
+        int samples = Mathf.RoundToInt(AUDIO_SAMPLE_RATE * loopLen);
+        float[] data = new float[samples];
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)AUDIO_SAMPLE_RATE;
+            float tensionLfo = 0.50f + 0.50f * Mathf.Sin(2f * Mathf.PI * 0.25f * t);
+
+            // 1. 어두운 도시 정전 저음 드론 (D1 36.75Hz + D2 73.5Hz + A2 110Hz)
+            float subDrone =
+                Mathf.Sin(2f * Mathf.PI * 36.75f * t) * 0.28f +
+                Mathf.Sin(2f * Mathf.PI * 73.5f * t) * 0.22f +
+                Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.08f * tensionLfo;
+
+            // 2. 1초 간격의 은밀한 심박 펄스 (60 BPM 더블 비트 느낌)
+            float secT = t % 1.0f;
+            float beat1 = Mathf.Clamp01(secT / 0.015f) * Mathf.Exp(-secT * 10.5f);
+            float secT2 = Mathf.Max(0f, secT - 0.25f);
+            float beat2 = (secT >= 0.25f) ? Mathf.Clamp01(secT2 / 0.015f) * Mathf.Exp(-secT2 * 14f) * 0.55f : 0f;
+            float heartbeat = Mathf.Sin(2f * Mathf.PI * 55.0f * t) * (beat1 + beat2) * 0.28f;
+
+            // 3. 단2도/완전5도 긴장감 텍스처 (Eb3 155.5Hz 극저음량)
+            float eerie = Mathf.Sin(2f * Mathf.PI * 155.5f * t) * 0.035f * (1f - tensionLfo);
+
+            data[i] = (float)Math.Tanh((subDrone + heartbeat + eerie) * 0.78f);
+        }
+
+        return BuildAudioClip("Synth_PlayingTensionBGM", data);
+    }
+
+    /// <summary>
+    /// [결과 정산 기본 BGM] 경기 종료 후 긴장이 풀리는 웅장한 Dmaj9 패드 (8초 무이음매 루프)
+    /// </summary>
+    private static AudioClip CreateSeamlessResultBgm()
+    {
+        const float loopLen = 8.0f;
+        int samples = Mathf.RoundToInt(AUDIO_SAMPLE_RATE * loopLen);
+        float[] data = new float[samples];
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)AUDIO_SAMPLE_RATE;
+            float swell = 0.65f + 0.35f * Mathf.Sin(2f * Mathf.PI * 0.125f * t);
+
+            // D2(73.5), A2(110), F#3(185), A3(220), C#4(277.25) 밝고 차분한 해결 화음
+            float chord =
+                Mathf.Sin(2f * Mathf.PI * 73.5f * t) * 0.26f +
+                Mathf.Sin(2f * Mathf.PI * 110.0f * t) * 0.16f +
+                Mathf.Sin(2f * Mathf.PI * 185.0f * t) * 0.14f * swell +
+                Mathf.Sin(2f * Mathf.PI * 220.0f * t) * 0.12f * swell +
+                Mathf.Sin(2f * Mathf.PI * 277.25f * t) * 0.07f;
+
+            data[i] = (float)Math.Tanh(chord * 0.72f);
+        }
+
+        return BuildAudioClip("Synth_ResultBGM", data);
+    }
+
+    /// <summary>
+    /// [경기 시작 암전 효과음] 도시 전력이 꺼지며 아레나가 암전되는 저음 파워다운 드롭
+    /// </summary>
+    private static AudioClip GetOrCreateMatchStartSfx()
+    {
+        if (synthMatchStartSfx != null) return synthMatchStartSfx;
+
+        float length = 0.85f;
+        int samples = Mathf.RoundToInt(AUDIO_SAMPLE_RATE * length);
+        float[] data = new float[samples];
+        double phase = 0.0;
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)AUDIO_SAMPLE_RATE;
+            float p = t / length;
+            float freq = Mathf.Lerp(175f, 34f, Mathf.Pow(p, 0.55f));
+            phase += (2.0 * Math.PI * freq) / AUDIO_SAMPLE_RATE;
+
+            float env = Mathf.Clamp01(t / 0.015f) * Mathf.Exp(-t * 3.1f);
+            float tone = (float)Math.Tanh(Math.Sin(phase) * 1.4);
+            data[i] = tone * env * 0.78f;
+        }
+
+        synthMatchStartSfx = BuildAudioClip("Synth_MatchStartBlackout", data);
+        return synthMatchStartSfx;
+    }
+
+    /// <summary>
+    /// [큐브 반납 득점 효과음] 중앙 포털 전송 성공을 알리는 깔끔한 3음 상승 신스
+    /// </summary>
+    private static AudioClip GetOrCreateScoreDeliverSfx()
+    {
+        if (synthScoreDeliverSfx != null) return synthScoreDeliverSfx;
+
+        float length = 0.65f;
+        int samples = Mathf.RoundToInt(AUDIO_SAMPLE_RATE * length);
+        float[] data = new float[samples];
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)AUDIO_SAMPLE_RATE;
+
+            float n1 = Mathf.Sin(2f * Mathf.PI * 293.66f * t) * Mathf.Clamp01(t / 0.01f) * Mathf.Exp(-t * 7.0f);
+            float t2 = Mathf.Max(0f, t - 0.08f);
+            float n2 = (t >= 0.08f) ? Mathf.Sin(2f * Mathf.PI * 440.00f * t2) * Mathf.Clamp01(t2 / 0.01f) * Mathf.Exp(-t2 * 7.0f) : 0f;
+            float t3 = Mathf.Max(0f, t - 0.16f);
+            float n3 = (t >= 0.16f) ? Mathf.Sin(2f * Mathf.PI * 587.33f * t3) * Mathf.Clamp01(t3 / 0.01f) * Mathf.Exp(-t3 * 5.2f) : 0f;
+
+            data[i] = (n1 * 0.35f + n2 * 0.35f + n3 * 0.42f) * 0.78f;
+        }
+
+        synthScoreDeliverSfx = BuildAudioClip("Synth_ScoreDeliver", data);
+        return synthScoreDeliverSfx;
+    }
+
+    /// <summary>
+    /// [경기 종료 효과음] 승패가 확정되었음을 알리는 묵직한 신스 마무리 화음
+    /// </summary>
+    private static AudioClip GetOrCreateMatchEndSfx()
+    {
+        if (synthMatchEndSfx != null) return synthMatchEndSfx;
+
+        float length = 1.25f;
+        int samples = Mathf.RoundToInt(AUDIO_SAMPLE_RATE * length);
+        float[] data = new float[samples];
+
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)AUDIO_SAMPLE_RATE;
+            float env = Mathf.Clamp01(t / 0.025f) * Mathf.Exp(-t * 2.4f);
+
+            float bass = Mathf.Sin(2f * Mathf.PI * 146.83f * t) * 0.36f;
+            float mid = Mathf.Sin(2f * Mathf.PI * 220.00f * t) * 0.26f;
+            float third = Mathf.Sin(2f * Mathf.PI * 369.99f * t) * 0.22f;
+            float top = Mathf.Sin(2f * Mathf.PI * 587.33f * t) * 0.18f;
+
+            data[i] = (float)Math.Tanh((bass + mid + third + top) * env * 1.15f) * 0.78f;
+        }
+
+        synthMatchEndSfx = BuildAudioClip("Synth_MatchEnd", data);
+        return synthMatchEndSfx;
+    }
+
+    private static AudioClip BuildAudioClip(string clipName, float[] samples)
+    {
+        AudioClip clip = AudioClip.Create(clipName, samples.Length, 1, AUDIO_SAMPLE_RATE, false);
+        clip.SetData(samples, 0);
+        return clip;
+    }
+
+    // =========================================================================
     // 내부 유틸리티 (조명 전환, 스폰 초기화, 프로퍼티 갱신)
     // =========================================================================
 
     /// <summary>
-    /// 상태 변경 시 Directional Light 밝기를 즉시 전환하고 구독 중인 모든 매니저에 알림을 보냅니다.
+    /// 상태 변경 시 Directional Light 밝기와 상태별 BGM을 즉시 전환하고 구독 중인 모든 매니저에 알림을 보냅니다.
     /// </summary>
     private void ApplyLocalState(GameState newState, float newRemainingTime, bool notifyEvents)
     {
@@ -629,6 +1024,9 @@ public class GameManager : MonoBehaviourPunCallbacks
                     break;
             }
         }
+
+        // 상태에 맞춰 대기 광장 / 본 경기 암전 / 결과 정산 BGM 자동 크로스페이드
+        CrossfadeBgmForState(currentState);
 
         Debug.Log($"[GameManager] 상태 전환 -> {currentState} (남은 시간: {remainingTime:F1}초)");
 
@@ -691,6 +1089,16 @@ public class GameManager : MonoBehaviourPunCallbacks
                 cubeHolderActors.Add(actorNum);
             }
         }
+    }
+
+    private int GetSumOfAllScores()
+    {
+        int sum = 0;
+        foreach (var pair in scoreByActor)
+        {
+            sum += pair.Value;
+        }
+        return sum;
     }
 
     /// <summary>
