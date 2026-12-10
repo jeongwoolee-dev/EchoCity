@@ -58,6 +58,8 @@ MonoBehaviour:
   - RPC_RequestPickupCube
   - RPC_SpawnGroundCube
   - RPC_TransferCubeOnSteal
+  - RPC_RequestEMPFreeze
+  - RPC_SyncDroneState
   DisableAutoOpenWizard: 1
   ShowSettings: 1
   DevRegionSetOnce: 0
