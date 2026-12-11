@@ -1,17 +1,33 @@
+using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.SceneManagement;
 using Photon.Pun;
 
 /// <summary>
-/// [역할] 플레이어의 행동(이동 발자국, Space/좌클릭 수동 펄스, Shift/우클릭 대시,
-/// 데이터 큐브 보유, M4 채팅/감정표현)에 따라 네온 음파(EchoWave)를 발사하고,
-/// PhotonView.RPC(RpcTarget.All)를 통해 방 안의 모든 참가자 화면에 동일하게 동기화하는 컴포넌트입니다.
-/// M6 아이템 효과(사일런트 부츠 발자국 차단, EMP 침묵, 오버차지 소나) 연동 인터페이스도 포함합니다.
+/// [역할] 1) 플레이어의 행동(이동 발자국, Space/좌클릭 수동 펄스, Shift/우클릭 대시,
+/// 데이터 큐브 보유, 채팅/감정표현)에 따라 네온 음파(EchoWave)를 발사하고
+/// PhotonView.RPC(RpcTarget.All)로 모든 참가자 화면에 동기화합니다.
+/// 2) 본 경기(Playing) 암흑 상태에서는 바닥 데이터 큐브, 바닥 아이템, 상대방 아바타와 닉네임을
+/// 기본 숨김 처리하고, 확산 중인 EchoWave가 실제로 스쳐 지나갈 때만 일시적으로 노출하는
+/// Echo Reveal(음파 시야) 시스템을 로컬 소유자 PC에서 수행합니다.
 /// </summary>
 [RequireComponent(typeof(PhotonView))]
 [RequireComponent(typeof(PlayerController))]
 public class EchoEmitter : MonoBehaviourPun
 {
+    /// <summary>
+    /// 암흑 상태에서 음파 도달 여부에 따라 가시성을 제어할 대상(바닥 큐브 · 바닥 아이템 · 상대 플레이어) 정보입니다.
+    /// </summary>
+    private class RevealTarget
+    {
+        public Transform RootTransform;
+        public Renderer[] Renderers;
+        public Canvas[] Canvases;
+        public float RevealUntilTime;
+    }
+
     [Header("음파 프리팹 연결 (필수)")]
     [Tooltip("Assets/Prefabs/EchoWave 프리팹을 드래그해 연결하세요.")]
     [SerializeField] private GameObject echoWavePrefab;
@@ -45,6 +61,16 @@ public class EchoEmitter : MonoBehaviourPun
     [Tooltip("큐브 운반자를 어둠 속에서 직관적으로 식별하기 위한 황금빛 신호 색상")]
     [SerializeField] private Color cubeSignalColor = new Color(1.0f, 0.84f, 0.15f);
 
+    [Header("6. 음파 시야 노출(Echo Reveal) 설정 (기획서 3.2 기준)")]
+    [Tooltip("체크 시 본 경기 암전 중 바닥 큐브·아이템·상대 아바타를 숨기고 음파가 스칠 때만 노출합니다.")]
+    [SerializeField] private bool enableEchoReveal = true;
+
+    [Tooltip("음파 링 외곽 경계에 스친 큐브·상대방도 자연스럽게 드러나도록 더하는 판정 여유 반경 (m)")]
+    [SerializeField] private float revealHitPadding = 0.75f;
+
+    [Tooltip("수동 펄스·채팅·대시·EMP·소나 등 대형 음파가 사라진 뒤에도 포착 대상을 잠시 유지할 잔상 시간 (초)")]
+    [SerializeField] private float largeWaveLingerSeconds = 0.75f;
+
     // === 내부 컴포넌트 참조 ===
     private PlayerController playerController;
     private PlayerCustomization playerCustomization;
@@ -54,13 +80,18 @@ public class EchoEmitter : MonoBehaviourPun
     private float cubeSignalTimer = 0f;
     private float manualPulseCooldownTimer = 0f;
     private float chatEchoCooldownTimer = 0f;
-    private float silenceTimeRemaining = 0f; // M6 EMP 피격 시 음파 봉쇄 잔여 시간
+    private float silenceTimeRemaining = 0f; // EMP 피격 시 음파 봉쇄 잔여 시간
 
     // === 외부 시스템 연동 상태 플래그 ===
-    private bool isSilentFootsteps = false;  // M6 사일런트 부츠 활성화 여부
-    private bool isInputLocked = false;      // M4 채팅 입력창 활성화 시 Space 입력 차단
+    private bool isSilentFootsteps = false;  // 사일런트 부츠 활성화 여부
+    private bool isInputLocked = false;      // 채팅 입력창 활성화 시 Space 입력 차단
 
-    // === M5 HUDManager 쿨타임 UI 연동용 공개 프로퍼티 ===
+    // === Echo Reveal(음파 시야 노출) 내부 추적 캐시 (로컬 플레이어 PC에서만 사용) ===
+    private readonly Dictionary<GameObject, RevealTarget> revealTargets = new Dictionary<GameObject, RevealTarget>();
+    private readonly List<GameObject> sceneRootBuffer = new List<GameObject>(64);
+    private readonly List<GameObject> staleTargetKeys = new List<GameObject>();
+
+    // === HUDManager 쿨타임 UI 연동용 공개 프로퍼티 ===
     public float PulseCooldownRemaining => Mathf.Max(0f, manualPulseCooldownTimer);
     public float PulseCooldownDuration => manualPulseCooldown;
     public float ChatEchoCooldownRemaining => Mathf.Max(0f, chatEchoCooldownTimer);
@@ -104,6 +135,184 @@ public class EchoEmitter : MonoBehaviourPun
         HandleFootstepEcho();
         HandleCubeHoldingEcho();
     }
+
+    private void LateUpdate()
+    {
+        // 모든 스폰(CubeManager, PlayerItemHandler)과 음파 확산(EchoWave.Update)이 끝난 뒤
+        // 카메라 렌더링 직전에 Echo Reveal 가시성을 일괄 갱신해 1프레임 깜빡임도 차단합니다.
+        if (!photonView.IsMine)
+            return;
+
+        UpdateEchoRevealSystem();
+    }
+
+    // =========================================================================
+    // 음파 시야 노출(Echo Reveal) 핵심 로직 (기획서 3.2)
+    // =========================================================================
+
+    /// <summary>
+    /// 본 경기(Playing) 중에는 바닥 데이터 큐브, 바닥 아이템, 상대방 아바타(및 머리 위 닉네임)를
+    /// 어둠 속에 숨기고, 확산 중인 EchoWave가 도달한 대상만 일시적으로 노출합니다.
+    /// (중앙 포털 가이드 링, AI 경비 드론의 희미한 붉은빛, 본인 아바타는 기획서 기준대로 상시 표시)
+    /// </summary>
+    private void UpdateEchoRevealSystem()
+    {
+        SyncRevealTargetsFromScene();
+
+        bool isBlackoutPlaying = enableEchoReveal &&
+                                 GameManager.Instance != null &&
+                                 GameManager.Instance.CurrentState == GameState.Playing;
+
+        // 대기 광장(WaitingRoom) 또는 결과창(Result)에서는 모든 큐브·아이템·상대방을 100% 표시
+        if (!isBlackoutPlaying)
+        {
+            foreach (var pair in revealTargets)
+            {
+                RevealTarget target = pair.Value;
+                if (target == null) continue;
+
+                target.RevealUntilTime = 0f;
+                SetTargetVisibility(target, true);
+            }
+            return;
+        }
+
+        float now = Time.time;
+        List<EchoWave> activeWaves = EchoWave.ActiveWaves;
+
+        foreach (var pair in revealTargets)
+        {
+            RevealTarget target = pair.Value;
+            if (target == null || target.RootTransform == null) continue;
+
+            Vector3 targetPos = target.RootTransform.position;
+
+            // 현재 확산 중인 모든 음파(본인·상대·큐브 신호·채팅·소나) 중 하나라도 대상에 닿았는지 판정
+            for (int i = 0; i < activeWaves.Count; i++)
+            {
+                EchoWave wave = activeWaves[i];
+                if (wave == null || !wave.IsVisualActive) continue;
+
+                Vector3 diff = targetPos - wave.WaveOrigin;
+                diff.y = 0f;
+
+                float hitRadius = wave.CurrentRadius + revealHitPadding;
+                if (diff.sqrMagnitude <= hitRadius * hitRadius)
+                {
+                    // 발자국(3m)·큐브신호(5m)는 파동 유지 시간 동안, 수동펄스·채팅·대시·소나는 추가 잔상 시간까지 노출
+                    float extraLinger = (wave.MaxRadius > 5.5f) ? largeWaveLingerSeconds : 0f;
+                    float waveRevealEnd = wave.WaveEndTime + extraLinger;
+
+                    if (waveRevealEnd > target.RevealUntilTime)
+                    {
+                        target.RevealUntilTime = waveRevealEnd;
+                    }
+                }
+            }
+
+            bool shouldBeVisible = (now <= target.RevealUntilTime);
+            SetTargetVisibility(target, shouldBeVisible);
+        }
+    }
+
+    /// <summary>
+    /// 현재 씬의 루트 오브젝트를 비할당(Zero-Alloc) 방식으로 확인해
+    /// 새로 생성된 데이터 큐브, 아이템, 상대 플레이어 아바타를 즉시 추적 목록에 등록합니다.
+    /// </summary>
+    private void SyncRevealTargetsFromScene()
+    {
+        // 1. 파괴(획득·소멸·퇴장)된 대상 정리
+        staleTargetKeys.Clear();
+        foreach (var pair in revealTargets)
+        {
+            if (pair.Key == null)
+            {
+                staleTargetKeys.Add(pair.Key);
+            }
+        }
+        for (int i = 0; i < staleTargetKeys.Count; i++)
+        {
+            revealTargets.Remove(staleTargetKeys[i]);
+        }
+
+        // 2. 씬 루트 오브젝트에서 미등록 큐브·아이템·상대 플레이어 탐색
+        Scene activeScene = SceneManager.GetActiveScene();
+        if (!activeScene.IsValid()) return;
+
+        sceneRootBuffer.Clear();
+        activeScene.GetRootGameObjects(sceneRootBuffer);
+
+        for (int i = 0; i < sceneRootBuffer.Count; i++)
+        {
+            GameObject rootObj = sceneRootBuffer[i];
+            if (rootObj == null || rootObj == gameObject || revealTargets.ContainsKey(rootObj))
+                continue;
+
+            bool isDataCube = rootObj.name.StartsWith("DataCube_", StringComparison.Ordinal);
+            bool isGroundItem = rootObj.name.StartsWith("Item_", StringComparison.Ordinal);
+            bool isRemotePlayer = false;
+
+            if (!isDataCube && !isGroundItem &&
+                rootObj.TryGetComponent(out PlayerController otherPc) &&
+                otherPc.photonView != null &&
+                !otherPc.photonView.IsMine)
+            {
+                isRemotePlayer = true;
+            }
+
+            if (isDataCube || isGroundItem || isRemotePlayer)
+            {
+                // 비활성 자식(CarriedCubeVisual, 선택되지 않은 장식 등)까지 모두 수집해 상태 충돌 차단
+                Renderer[] renderers = rootObj.GetComponentsInChildren<Renderer>(true);
+                Canvas[] canvases = isRemotePlayer
+                    ? rootObj.GetComponentsInChildren<Canvas>(true)
+                    : Array.Empty<Canvas>();
+
+                revealTargets[rootObj] = new RevealTarget
+                {
+                    RootTransform = rootObj.transform,
+                    Renderers = renderers,
+                    Canvases = canvases,
+                    RevealUntilTime = 0f
+                };
+            }
+        }
+    }
+
+    /// <summary>
+    /// GameObject.SetActive 대신 Renderer.enabled와 Canvas.enabled만 제어하므로
+    /// CubeManager(머리 위 큐브)나 ChatManager(말풍선) 로직과 충돌하지 않습니다.
+    /// </summary>
+    private void SetTargetVisibility(RevealTarget target, bool visible)
+    {
+        if (target.Renderers != null)
+        {
+            for (int i = 0; i < target.Renderers.Length; i++)
+            {
+                Renderer r = target.Renderers[i];
+                if (r != null && r.enabled != visible)
+                {
+                    r.enabled = visible;
+                }
+            }
+        }
+
+        if (target.Canvases != null)
+        {
+            for (int i = 0; i < target.Canvases.Length; i++)
+            {
+                Canvas c = target.Canvases[i];
+                if (c != null && c.enabled != visible)
+                {
+                    c.enabled = visible;
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 음파 발사 입력 · 타이머 · 네트워크 RPC 동기화
+    // =========================================================================
 
     /// <summary>
     /// 수동 펄스, 채팅 음파 쿨타임 및 EMP 침묵 잔여 시간을 매 프레임 차감합니다.
@@ -179,7 +388,7 @@ public class EchoEmitter : MonoBehaviourPun
     }
 
     /// <summary>
-    /// 데이터 큐브를 들고 있는 동안 1.5초마다 반경 5m 위치 노출 신호를 자동 발생시킵니다. (M5 연동)
+    /// 데이터 큐브를 들고 있는 동안 1.5초마다 반경 5m 위치 노출 신호를 자동 발생시킵니다.
     /// </summary>
     private void HandleCubeHoldingEcho()
     {
@@ -222,12 +431,11 @@ public class EchoEmitter : MonoBehaviourPun
     }
 
     // =========================================================================
-    // 외부 스크립트(M4 ChatManager, M6 PlayerItemHandler) 연동용 공개 함수
+    // 외부 스크립트(ChatManager, PlayerItemHandler) 연동용 공개 함수
     // =========================================================================
 
     /// <summary>
-    /// [M4 채팅/감정표현 연동] 쿨타임(4초)이 준비되었다면 반경 15m 초대형 음파를 발사하고 true를 반환합니다.
-    /// (쿨타임 중이거나 EMP 침묵 상태라도 채팅 텍스트는 전송하되 음파만 생략할 수 있게 bool 반환)
+    /// [채팅/감정표현 연동] 쿨타임(4초)이 준비되었다면 반경 15m 초대형 음파를 발사하고 true를 반환합니다.
     /// </summary>
     public bool TryEmitChatEcho()
     {
@@ -249,7 +457,6 @@ public class EchoEmitter : MonoBehaviourPun
 
     /// <summary>
     /// [네트워크 전체 음파 발사] Photon RPC를 통해 방 안 모든 참가자 화면에 음파를 동시 생성합니다.
-    /// Color 타입은 Photon 기본 직렬화 대상이 아니므로 float(r, g, b) 원시값으로 분리해 안전하게 전송합니다.
     /// </summary>
     public void EmitNetworkEcho(Vector3 origin, float radius, float duration, Color color, bool alertsAI)
     {
@@ -269,7 +476,7 @@ public class EchoEmitter : MonoBehaviourPun
     }
 
     /// <summary>
-    /// [M6 오버차지 소나 연동] 본인 화면에만 광역 스캔 파동을 생성합니다. (필요 시 AI 어그로만 전파)
+    /// [오버차지 소나 연동] 본인 화면에만 광역 스캔 파동을 생성합니다.
     /// </summary>
     public void EmitLocalOnlyEcho(Vector3 origin, float radius, float duration, Color color, bool alertsAI)
     {
@@ -277,7 +484,7 @@ public class EchoEmitter : MonoBehaviourPun
     }
 
     /// <summary>
-    /// [M6 사일런트 부츠 연동] true로 설정하면 이동 시 발자국 음파가 완전히 차단됩니다.
+    /// [사일런트 부츠 연동] true로 설정하면 이동 시 발자국 음파가 완전히 차단됩니다.
     /// </summary>
     public void SetSilentFootsteps(bool silent)
     {
@@ -285,7 +492,7 @@ public class EchoEmitter : MonoBehaviourPun
     }
 
     /// <summary>
-    /// [M4 채팅 입력 연동] 채팅 입력창에 타이핑하는 동안 Space 음파 발사를 일시 잠급니다.
+    /// [채팅 입력 연동] 채팅 입력창에 타이핑하는 동안 Space 음파 발사를 일시 잠급니다.
     /// </summary>
     public void SetInputLocked(bool locked)
     {
@@ -293,7 +500,7 @@ public class EchoEmitter : MonoBehaviourPun
     }
 
     /// <summary>
-    /// [네트워크 RPC - M6 EMP 연동] EMP 펄스에 피격된 플레이어의 음파 발사를 지정 시간 동안 봉쇄합니다.
+    /// [네트워크 RPC - EMP 연동] EMP 펄스에 피격된 플레이어의 음파 발사를 지정 시간 동안 봉쇄합니다.
     /// </summary>
     [PunRPC]
     public void RPC_ApplySilence(float duration)
@@ -334,19 +541,28 @@ public class EchoEmitter : MonoBehaviourPun
         }
     }
 
-    /// <summary>
-    /// 현재 아바타의 커스터마이징 네온 색상을 반환합니다.
-    /// </summary>
     private Color GetPlayerNeonColor()
     {
         return (playerCustomization != null) ? playerCustomization.CurrentNeonColor : Color.cyan;
     }
 
-    /// <summary>
-    /// 현재 마우스 커서가 UI 요소 위에 올라가 있는지 검사합니다.
-    /// </summary>
     private bool IsPointerOverUI()
     {
         return EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+    }
+
+    private void OnDestroy()
+    {
+        if (photonView != null && photonView.IsMine)
+        {
+            foreach (var pair in revealTargets)
+            {
+                if (pair.Value != null)
+                {
+                    SetTargetVisibility(pair.Value, true);
+                }
+            }
+            revealTargets.Clear();
+        }
     }
 }

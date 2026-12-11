@@ -1,11 +1,13 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
 /// [역할] 어둠 속 아레나에서 음파가 발생했을 때 원형 네온 링(LineRenderer)과
 /// Point Light 조명 반경을 실시간으로 확장·페이드아웃시켜 주변 지형을 노출하고,
 /// 3D 공간 효과음(커스텀 AudioClip 우선 재생, 미연결 시 다크 사이버펑크 잔향 신스 자동 합성)을 재생합니다.
-/// 또한 AI 경비 드론(GuardDroneAI)이 소리 발생 좌표를 감지할 수 있도록 전역 이벤트를 통보합니다.
+/// 또한 현재 확산 중인 음파 목록(ActiveWaves)을 노출해 EchoEmitter가 큐브·아이템·상대 아바타를
+/// 음파 도달 시점에만 일시적으로 표시하도록 연동하며, AI 경비 드론에 소리 발생 좌표를 통보합니다.
 /// </summary>
 [RequireComponent(typeof(LineRenderer))]
 [RequireComponent(typeof(AudioSource))]
@@ -17,6 +19,12 @@ public class EchoWave : MonoBehaviour
     /// GuardDroneAI(MasterClient)가 이 이벤트를 구독하여 음파 수색(Investigate)을 수행합니다.
     /// </summary>
     public static event Action<Vector3, float, bool> OnSoundEmitted;
+
+    /// <summary>
+    /// [Echo Reveal 연동용 활성 음파 목록]
+    /// 현재 화면에서 시각적으로 확산 중인 모든 음파 인스턴스를 추적합니다.
+    /// </summary>
+    public static readonly List<EchoWave> ActiveWaves = new List<EchoWave>();
 
     // === 절차적 사운드 합성 상수 및 메모리 캐시 (최초 1회만 생성해 CPU 부하 차단) ===
     private const int SAMPLE_RATE = 44100;
@@ -93,19 +101,29 @@ public class EchoWave : MonoBehaviour
 
     private Color waveColor;
     private float maxRadius;
+    private float currentRadius;
     private float duration;
+    private float waveEndTime;
     private float peakLightIntensity;
     private float elapsedTime;
     private bool isInitialized = false;
     private bool isVisualFinished = false;
 
+    // === EchoEmitter(Echo Reveal) 조회용 공개 프로퍼티 ===
+    public Vector3 WaveOrigin => transform.position;
+    public float CurrentRadius => currentRadius;
+    public float MaxRadius => maxRadius;
+    public float WaveEndTime => waveEndTime;
+    public bool IsVisualActive => isInitialized && !isVisualFinished && waveColor.maxColorComponent > 0.05f;
+
     /// <summary>
-    /// 에디터 Play 재시작 시 정적 이벤트와 사운드 캐시 참조를 안전하게 초기화합니다.
+    /// 에디터 Play 재시작 시 정적 이벤트, 활성 음파 목록, 사운드 캐시 참조를 안전하게 초기화합니다.
     /// </summary>
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     private static void ResetStaticState()
     {
         OnSoundEmitted = null;
+        ActiveWaves.Clear();
         synthFootstep = null;
         synthSonarBlip = null;
         synthCubeSignal = null;
@@ -156,7 +174,7 @@ public class EchoWave : MonoBehaviour
 
     /// <summary>
     /// 음파 생성 직후 색상, 확산 반경, 유지 시간, AI 경비 드론 감지 여부를 주입하여
-    /// 파동 시각화·3D 효과음 재생·AI 소리 통보를 동시에 시작합니다.
+    /// 파동 시각화·3D 효과음 재생·Echo Reveal 등록·AI 소리 통보를 동시에 시작합니다.
     /// </summary>
     public void Initialize(Color color, float targetRadius, float lifeDuration, bool alertsAI)
     {
@@ -164,7 +182,9 @@ public class EchoWave : MonoBehaviour
         isVisualFinished = false;
         waveColor = color;
         maxRadius = Mathf.Max(startRadius + 0.5f, targetRadius);
+        currentRadius = startRadius;
         duration = Mathf.Max(0.2f, lifeDuration);
+        waveEndTime = Time.time + duration;
         elapsedTime = 0f;
 
         // URP 역제곱 감쇠 환경에서 작은 음파(3m)는 은은하게, 큰 음파(15m)는 멀리까지 밝히도록 밝기 계산
@@ -181,10 +201,18 @@ public class EchoWave : MonoBehaviour
         UpdateRingGeometry(startRadius, startRingWidth);
         ApplyVisualFade(1f);
 
-        // 비가시 AI 어그로 전달용(Color.black)이 아닐 때만 음파 종류별 3D 효과음 재생
-        if (enableEchoSound && waveColor.maxColorComponent > 0.05f)
+        // 비가시 AI 어그로 전달용(Color.black)이 아닐 때만 활성 음파 목록 등록 및 3D 효과음 재생
+        if (waveColor.maxColorComponent > 0.05f)
         {
-            PlayWaveSoundBySpec(targetRadius, alertsAI);
+            if (!ActiveWaves.Contains(this))
+            {
+                ActiveWaves.Add(this);
+            }
+
+            if (enableEchoSound)
+            {
+                PlayWaveSoundBySpec(targetRadius, alertsAI);
+            }
         }
 
         // AI 경비 드론 등 소리를 듣는 시스템에 발생 좌표와 반경 통보
@@ -210,7 +238,7 @@ public class EchoWave : MonoBehaviour
 
         // 1. Ease-Out 곡선으로 초반에 빠르게 퍼지고 끝에서 부드럽게 감속하는 확산 반경 계산
         float easeOut = 1f - Mathf.Pow(1f - progress, 2f);
-        float currentRadius = Mathf.Lerp(startRadius, maxRadius, easeOut);
+        currentRadius = Mathf.Lerp(startRadius, maxRadius, easeOut);
 
         // 2. 확산될수록 링 두께를 점차 얇게 줄임
         float currentWidth = Mathf.Lerp(startRingWidth, endRingWidth, progress);
@@ -231,10 +259,11 @@ public class EchoWave : MonoBehaviour
             pointLight.intensity = peakLightIntensity * (fade * fade);
         }
 
-        // 5. 시각 유지 시간 종료 시 링·광원 숨김 (외부 긴 음원이 재생 중이면 끝까지 재생 후 파괴)
+        // 5. 시각 유지 시간 종료 시 활성 음파 해제 및 링·광원 숨김 (외부 긴 음원 재생 중이면 끝까지 재생 후 파괴)
         if (elapsedTime >= duration)
         {
             isVisualFinished = true;
+            ActiveWaves.Remove(this);
             lineRenderer.enabled = false;
             if (pointLight != null) pointLight.enabled = false;
 
@@ -408,9 +437,6 @@ public class EchoWave : MonoBehaviour
         synthOverchargeSonar = CreateDarkOverchargeSonarClip();
     }
 
-    /// <summary>
-    /// 1) 발자국: 묵직하고 절제된 아스팔트/금속 바닥 탭 + 미세 잔향
-    /// </summary>
     private static AudioClip CreateDarkFootstepClip()
     {
         float length = 0.11f;
@@ -440,9 +466,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_Footstep", wet);
     }
 
-    /// <summary>
-    /// 2) 수동 펄스(12m): 어두운 도시에 울려 퍼지는 잠수함/사이버 소나 핑 (E4 330Hz + B4 495Hz + 서브 110Hz + 3단 벽면 잔향)
-    /// </summary>
     private static AudioClip CreateDarkManualPulseClip()
     {
         float length = 0.42f;
@@ -459,7 +482,6 @@ public class EchoWave : MonoBehaviour
             float pingEnv = SmoothAttack(t, 0.012f) * Mathf.Exp(-t * 9.5f);
             float subEnv = SmoothAttack(t, 0.008f) * Mathf.Exp(-t * 14f);
 
-            // 부드러운 저중음 소나 톤 (날카로운 고음 배제)
             float core = Mathf.Sin(2f * Mathf.PI * 329.63f * t) * pingEnv * 0.55f;
             float fifth = Mathf.Sin(2f * Mathf.PI * 493.88f * t) * pingEnv * 0.20f;
             float subThump = (float)Math.Sin(subPhase) * subEnv * 0.42f;
@@ -467,14 +489,10 @@ public class EchoWave : MonoBehaviour
             dry[i] = Mathf.Clamp(core + fifth + subThump, -1f, 1f) * 0.78f;
         }
 
-        // 0.21초 간격으로 점점 먹먹해지며 사라지는 3단 도시 반사 메아리 적용
         float[] wet = AddDampedEchoTail(dry, 0.21f, 0.42f, 3);
         return BuildAudioClip("DarkSynth_ManualPulse", wet);
     }
 
-    /// <summary>
-    /// 3) 채팅 / 외치기(15m): 사이버 무전 송신 펄스 + 묵직한 단조(Am9) 공명 화음 + 광역 잔향
-    /// </summary>
     private static AudioClip CreateDarkChatEchoClip()
     {
         float length = 0.56f;
@@ -485,7 +503,6 @@ public class EchoWave : MonoBehaviour
         {
             float t = i / (float)SAMPLE_RATE;
 
-            // A3(220Hz), C4(261.6Hz), E4(329.6Hz), B4(493.9Hz) 다크 사이버펑크 단조 패드 공명
             float env1 = SmoothAttack(t, 0.018f) * Mathf.Exp(-t * 5.5f);
             float t2 = Mathf.Max(0f, t - 0.045f);
             float env2 = (t >= 0.045f) ? SmoothAttack(t2, 0.018f) * Mathf.Exp(-t2 * 6.0f) : 0f;
@@ -502,9 +519,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_ChatEcho", wet);
     }
 
-    /// <summary>
-    /// 4) 대시(6m): 공기 압축 저음 펀치 + 부드러운 저역 필터 바람 가속음
-    /// </summary>
     private static AudioClip CreateDarkDashClip()
     {
         float length = 0.28f;
@@ -523,7 +537,6 @@ public class EchoWave : MonoBehaviour
             float freq = Mathf.Lerp(210f, 52f, Mathf.Pow(p, 0.7f));
             phase += (2.0 * Math.PI * freq) / SAMPLE_RATE;
 
-            // 2단 저역통과 필터로 거친 잡음 대신 매끄러운 에어 부스트 질감 생성
             float white = (float)(rng.NextDouble() * 2.0 - 1.0);
             float cutoff = Mathf.Lerp(0.18f, 0.03f, p);
             lp1 = Mathf.Lerp(lp1, white, cutoff);
@@ -538,9 +551,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_Dash", wet);
     }
 
-    /// <summary>
-    /// 5) 큐브 보유 신호(5m): 귀에 거슬리지 않는 은은한 저중음 크리스탈 펄스 (D4 293.7Hz + A4 440Hz)
-    /// </summary>
     private static AudioClip CreateDarkCubeSignalClip()
     {
         float length = 0.34f;
@@ -560,9 +570,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_CubeSignal", wet);
     }
 
-    /// <summary>
-    /// 6) EMP 펄스(8m): 전력이 끊기는 듯한 깊은 서브베이스 드롭(185Hz -> 30Hz) + 억제된 전기 방전음
-    /// </summary>
     private static AudioClip CreateDarkEmpClip()
     {
         float length = 0.62f;
@@ -583,7 +590,6 @@ public class EchoWave : MonoBehaviour
             float white = (float)(rng.NextDouble() * 2.0 - 1.0);
             lpNoise = Mathf.Lerp(lpNoise, white, 0.15f);
 
-            // 부드러운 소프트 클리핑으로 묵직한 사이버펑크 베이스 타격감 강화
             float bass = (float)Math.Tanh(Math.Sin(bassPhase) * 1.6);
             float crackle = lpNoise * Mathf.Abs(Mathf.Sin(2f * Mathf.PI * 22f * t)) * Mathf.Exp(-t * 11f) * 0.45f;
             float env = SmoothAttack(t, 0.006f) * Mathf.Exp(-t * 3.8f);
@@ -595,9 +601,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_EMP", wet);
     }
 
-    /// <summary>
-    /// 7) 오버차지 소나(25m): 깊은 저음 레이더 스캔 스윕(130Hz -> 340Hz) + 광활한 다중 메아리
-    /// </summary>
     private static AudioClip CreateDarkOverchargeSonarClip()
     {
         float length = 0.78f;
@@ -624,9 +627,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_OverchargeSonar", wet);
     }
 
-    /// <summary>
-    /// 8) 소나 보조 마커 블립: 낮고 세련된 520Hz 단발 레이더 확인음
-    /// </summary>
     private static AudioClip CreateDarkSonarBlipClip()
     {
         float length = 0.14f;
@@ -644,9 +644,6 @@ public class EchoWave : MonoBehaviour
         return BuildAudioClip("DarkSynth_SonarBlip", wet);
     }
 
-    /// <summary>
-    /// [잔향 필터] 원음(dry) 뒤에 벽에 부딪혀 점점 어둡고 작게 되돌아오는 에코(Echo Tail)를 합성합니다.
-    /// </summary>
     private static float[] AddDampedEchoTail(float[] dry, float delaySeconds, float decayFactor, int tapCount)
     {
         int delaySamples = Mathf.Max(1, Mathf.RoundToInt(SAMPLE_RATE * delaySeconds));
@@ -660,7 +657,6 @@ public class EchoWave : MonoBehaviour
 
         for (int tap = 1; tap <= tapCount; tap++)
         {
-            // 반사될 때마다 고주파를 부드럽게 깎아(저역통과) 실제 어두운 공간 잔향 질감 구현
             float lpState = 0f;
             for (int i = 0; i < tapBuffer.Length; i++)
             {
@@ -677,7 +673,6 @@ public class EchoWave : MonoBehaviour
             gain *= decayFactor;
         }
 
-        // 클립 끝부분 20ms를 부드럽게 0으로 내려 틱 잡음 차단
         int fadeSamples = Mathf.Min(totalLength, Mathf.RoundToInt(SAMPLE_RATE * 0.02f));
         for (int i = 0; i < fadeSamples; i++)
         {
@@ -703,6 +698,8 @@ public class EchoWave : MonoBehaviour
 
     private void OnDestroy()
     {
+        ActiveWaves.Remove(this);
+
         if (runtimeRingMaterial != null)
         {
             Destroy(runtimeRingMaterial);
