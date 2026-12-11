@@ -2550,7 +2550,7 @@ MonoBehaviour:
   roundDuration: 180
   targetWinScore: 5
   minPlayersToStart: 2
-  allowSoloDebugStart: 1
+  allowSoloDebugStart: 0
   autoReturnToWaitingRoom: 1
   resultReturnCountdown: 5
   mainDirectionalLight: {fileID: 684859889}
